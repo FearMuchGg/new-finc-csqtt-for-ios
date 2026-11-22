@@ -1990,7 +1990,7 @@ do {
     // 🚨 And the WIRING: a diagnosis nothing calls is worth nothing. Build 339's
     // sabotage passed every test in its file because only the CALL SITE was gone.
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
-    check(tm.contains("errorMessage = Self.failureText(\"Failed to load VPN config\", error)"),
+    check(tm.contains("errorMessage = Self.failureText(String(localized: \"Failed to load VPN config\"), error)"),
           "🚨 the LOAD failure — the launch-time message a user screenshots — is classified "
           + "rather than published bare")
     check(tm.contains("errorMessage = Self.connectFailure(error)"),
@@ -2107,9 +2107,9 @@ do {
     check(tm.contains("VPNConfigFailure.classify(ns, entitlements: ent)"),
           "🚨 TunnelManager asks the classifier rather than re-deciding — three of these bugs "
           + "were a caller disagreeing with the rule it had already been given")
-    check(tm.contains("errorMessage = Self.failureText(\"Failed to load VPN config\", error)")
+    check(tm.contains("errorMessage = Self.failureText(String(localized: \"Failed to load VPN config\"), error)")
           && tm.contains("failureText(nil, error)")
-          && tm.contains("directModeError = Self.failureText(\"Could not switch routing\", error)"),
+          && tm.contains("directModeError = Self.failureText(String(localized: \"Could not switch routing\"), error)"),
           "🚨 all FOUR NE call sites route through it — load, connect, the Live Activity switch, "
           + "and setDirectMode, which the previous check could not see because it was scoped to "
           + "`errorMessage =`")
@@ -2558,7 +2558,7 @@ do {
               "the label is the action's")
         let cvb = codeWithoutComments("VKTurnProxy/VKTurnProxy/ContentView.swift")
         check(cvb.components(separatedBy: "ConnectButtonAction.forTap(status: tunnel.status, preBootstrapInProgress: tunnel.preBootstrapInProgress)").count - 1 == 1
-              && cvb.contains("private var buttonText: String { buttonAction.label }")
+              && cvb.contains("private var buttonText: LocalizedStringKey { buttonAction.label }")
               && cvb.contains("if buttonAction == .disconnect {")
               && !cvb.contains("if tunnel.status == .connected || tunnel.status == .connecting {"),
               "🚨 ContentView takes BOTH the label and the action from the one rule — no status test of its own in the button")
@@ -3061,9 +3061,13 @@ do {
     // name: the same defect under any other spelling passes. `@State ` (with the
     // space) does not match `@StateObject`, so the host keeps its tunnel and may
     // hold no per-render copy of anything at all. *(Review-caught, 63f25071.)*
-    check(!host.contains("@State "),
-          "🚨 …and the host holds NO @State whatsoever, so the snapshot cannot come back under a "
-          + "different name")
+    // The host is allowed exactly ONE @State: the tab selection, which is
+    // navigation and cannot carry a server snapshot. Anything else here would
+    // be the stale-copy hazard the check above names.
+    let stateDecls = host.components(separatedBy: "@State ").dropFirst()
+    check(stateDecls.allSatisfy { $0.hasPrefix("private var tab: CSQTTTab") },
+          "🚨 …and the host holds no @State beyond the tab selection, so the snapshot cannot "
+          + "come back under a different name")
     check(host.contains("ActiveServerControls(tunnel: tunnel)"),
           "the server-dependent controls are reached as a child view")
 
@@ -3101,10 +3105,10 @@ do {
     // moment the selected server stopped being the right answer for a live tunnel
     // (§34). The scan now pins only WHERE the text comes from; WHAT it says is
     // covered by fixtures, which is strictly stronger than any scan.
-    check(childBody.contains("Text(caption.subtitle)"),
-          "🚨 the subtitle is the shared caption, not a string this view builds — three surfaces "
-          + "answering the same question separately is how two of them kept naming the selected "
-          + "server while a different one was running")
+    check(childBody.contains("ServerPickerMenu(tunnel: tunnel)"),
+          "🚨 the server name is the picker's shared control, not a string this view builds — "
+          + "three surfaces answering the same question separately is how two of them kept naming "
+          + "the selected server while a different one was running")
     check(childBody.contains("caption.pendingSelection"),
           "…and the view renders the pending-selection note, or a selection that will not take "
           + "effect until the next connect is invisible")
@@ -4193,8 +4197,9 @@ do {
             check(false, "could not find \(start) in the provider")
         }
     }
-    check(provider.components(separatedBy: "timer.resume()").count - 1 == 2,
-          "exactly two timer.resume() calls in the provider (one per watchdog) — the order pins above are not satisfied by a duplicate")
+    check(provider.components(separatedBy: "timer.resume()").count - 1 == 3,
+          "exactly three timer.resume() calls in the provider (stats mirror, auth and csqtt watchdogs) — "
+          + "the order pins above are not satisfied by a duplicate")
 
     // (b) The SSID-fetch callback hops back onto pathMonitorQueue BEFORE it
     //     stores the SSID and runs the event; the path state is written on

@@ -53,6 +53,12 @@ jobs:
           set -o pipefail
           make -C WireGuardBridge xcframework 2>&1 | tee build-xcframework.log
 
+      - name: Swift harness (swiftcheck)
+        # Runs the Foundation-only checks (entitlements diagnosis, link parsing,
+        # config round-trip, localization invariants) before the app is built.
+        # Without this step a logic regression compiles and ships silently.
+        run: bash tools/swiftcheck/run.sh
+
       - name: Build the app (unsigned)
         run: |
           set -o pipefail

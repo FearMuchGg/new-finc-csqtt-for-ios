@@ -23,6 +23,10 @@ final class ServerStore: ObservableObject {
     private let d = UserDefaults.standard
     private let serversKey = "servers_v1"
     private let activeKey = "activeServerId"
+    /// A blob that exists but does not decode, kept before the store is rebuilt.
+    /// Diagnostic only: nothing reads it back, but it makes a corrupted store
+    /// recoverable instead of silently overwritten.
+    private let corruptKey = "servers_v1.corrupt"
 
     // The flat per-server keys projected/migrated. GLOBAL keys (vkLink, VKAuth,
     // forceLegacyCaptcha) are deliberately absent from these tables.
@@ -67,6 +71,12 @@ final class ServerStore: ObservableObject {
                 activeServerId = decoded[0].id
             }
         } else {
+            // A blob that exists but does not decode is PRESERVED before the
+            // store is rebuilt below: persist() would otherwise overwrite every
+            // server the user configured with a fresh "Server1".
+            if let broken = d.data(forKey: serversKey) {
+                d.set(broken, forKey: corruptKey)
+            }
             // First launch (or an unreadable store): capture the user's existing
             // single config from the flat keys as "Server1".
             let s = Self.serverFromFlatKeys(name: "Server1")

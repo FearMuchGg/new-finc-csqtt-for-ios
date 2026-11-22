@@ -170,19 +170,14 @@ struct SpeedTestServerPicker: View {
                 } header: {
                     Text("Found by searching Ookla — NOT necessarily near you")
                 } footer: {
-                    Text("These came from a search of Ookla's whole list, so the distance is "
-                         + "Ookla's estimate from where it believes this device is, and it can "
-                         + "be wrong by a continent. The latency, where shown, was measured.")
+                    Text("These came from a search of Ookla's whole list, so the distance is Ookla's estimate from where it believes this device is, and it can be wrong by a continent. The latency, where shown, was measured.")
                 }
             }
 
             Section {
                 EmptyView()
             } footer: {
-                Text("The list comes from the address the internet sees for this device, "
-                     + "so it changes when the VPN does. Pin one server if you want to "
-                     + "compare with the VPN on and off — otherwise the two runs measure "
-                     + "different paths.")
+                Text("The list comes from the address the internet sees for this device, so it changes when the VPN does. Pin one server if you want to compare with the VPN on and off — otherwise the two runs measure different paths.")
             }
         }
         .searchable(text: $query, prompt: "Name, city or sponsor")

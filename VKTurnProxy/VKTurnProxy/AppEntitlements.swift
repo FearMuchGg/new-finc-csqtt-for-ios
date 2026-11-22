@@ -73,7 +73,7 @@ struct AppEntitlements: Sendable {
     /// for a team, and it appears in the provisioning profile the IPA is
     /// signed with, not in the .p12 identity. What this constant records is
     /// the group from the profile this build was prepared against
-    /// (`TD7NS5K83C`, `group.e7646f4c0fb134c4.1`).
+    /// (`the signing team`, `group.e7646f4c0fb134c4.1`).
     ///
     /// `sharedGroup` below still prefers whatever this binary was ACTUALLY
     /// signed with: a re-signer substitutes its own groups, and using one of

@@ -1761,6 +1761,22 @@
         }
       }
     },
+    "Research mode discards a warm-up and reports the raw figure — confirmed bytes over the time they actually took — so runs at different thread counts can be compared.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Research mode discards a warm-up and reports the raw figure — confirmed bytes over the time they actually took — so runs at different thread counts can be compared."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Режим исследования отбрасывает прогрев и показывает сырую цифру — подтверждённые байты за фактически затраченное время — поэтому прогоны с разным числом потоков можно сравнивать."
+          }
+        }
+      }
+    },
     "Reset": {
       "localizations": {
         "en": {
@@ -2401,18 +2417,18 @@
         }
       }
     },
-    "The list comes from the address the internet sees for this device,": {
+    "The list comes from the address the internet sees for this device, so it changes when the VPN does. Pin one server if you want to compare with the VPN on and off — otherwise the two runs measure different paths.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The list comes from the address the internet sees for this device,"
+            "value": "The list comes from the address the internet sees for this device, so it changes when the VPN does. Pin one server if you want to compare with the VPN on and off — otherwise the two runs measure different paths."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Список построен по адресу, который интернет видит для этого устройства,"
+            "value": "Список строится по адресу, который интернет видит у этого устройства, поэтому меняется вместе с VPN. Закрепите один сервер, если хотите сравнивать с VPN включённым и выключенным — иначе два прогона измеряют разные пути."
           }
         }
       }
@@ -2449,18 +2465,18 @@
         }
       }
     },
-    "These came from a search of Ookla's whole list, so the distance is": {
+    "These came from a search of Ookla's whole list, so the distance is Ookla's estimate from where it believes this device is, and it can be wrong by a continent. The latency, where shown, was measured.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "These came from a search of Ookla's whole list, so the distance is"
+            "value": "These came from a search of Ookla's whole list, so the distance is Ookla's estimate from where it believes this device is, and it can be wrong by a continent. The latency, where shown, was measured."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Это результаты поиска по всему списку Ookla, поэтому расстояние"
+            "value": "Эти серверы найдены поиском по всему списку Ookla, поэтому расстояние — оценка Ookla по тому, где она считает это устройство, и она может ошибаться на целый континент. Задержка, где показана, измерена."
           }
         }
       }

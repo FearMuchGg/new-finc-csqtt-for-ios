@@ -199,6 +199,9 @@
   "Research mode discards a warm-up and reports the raw figure — ": [
     "SpeedTestView.swift"
   ],
+  "Research mode discards a warm-up and reports the raw figure — confirmed bytes over the time they actually took — so runs at different thread counts can be compared.": [
+    "SpeedTestView.swift"
+  ],
   "Reset": [
     "ContentView.swift"
   ],
@@ -294,6 +297,9 @@
   "The list comes from the address the internet sees for this device, ": [
     "SpeedTestServerPicker.swift"
   ],
+  "The list comes from the address the internet sees for this device, so it changes when the VPN does. Pin one server if you want to compare with the VPN on and off — otherwise the two runs measure different paths.": [
+    "SpeedTestServerPicker.swift"
+  ],
   "The tunnel had stopped": [
     "TunnelManager.swift"
   ],
@@ -301,6 +307,9 @@
     "TunnelManager.swift"
   ],
   "These came from a search of Ookla's whole list, so the distance is ": [
+    "SpeedTestServerPicker.swift"
+  ],
+  "These came from a search of Ookla's whole list, so the distance is Ookla's estimate from where it believes this device is, and it can be wrong by a continent. The latency, where shown, was measured.": [
     "SpeedTestServerPicker.swift"
   ],
   "Threads": [

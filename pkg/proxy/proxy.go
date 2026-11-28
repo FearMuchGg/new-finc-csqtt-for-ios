@@ -189,6 +189,10 @@ type Proxy struct {
 	peer   *net.UDPAddr
 	linkID string
 
+	// Per-instance test overrides set before starting sessions. Zero uses the default.
+	dtlsHandshakeTimeout time.Duration
+	srtpHandshakeTimeout time.Duration
+
 	// For packet I/O from the WireGuard side. sendCh carries a sendItem rather
 	// than a bare []byte so each packet's enqueue instant travels WITH it —
 	// see sendwait.go for why a parallel structure cannot pair them correctly.
@@ -332,6 +336,9 @@ type Proxy struct {
 	// Watchdog: last time a packet was received (unix seconds).
 	// Used to detect dead tunnels after iOS freeze/thaw.
 	lastRecvTime atomic.Int64
+
+	// Cumulative attempts invalidated by process suspension or a wake callback.
+	handshakeSuspended atomic.Uint64
 
 	// Pion silent-degradation detector. The pion TURN client logs Errorf when
 	// CreatePermission refresh fails and Warnf when ChannelBind refresh fails.
@@ -1012,6 +1019,13 @@ func (p *Proxy) startConnections() error {
 	// firing slightly after our calculated deadline (re-arms, scheduler
 	// jitter, etc). Empirically a few seconds is plenty.
 	const allSaturatedWaitSafety = 5 * time.Second
+	// The bootstrap: conn 0 is brought up ALONE, and the pool is told so for
+	// its whole length — a due peer recovery check is not handed to the one
+	// connection every other waits for (credPool.bootstrap). It ends
+	// where conn 0's attempts end, BEFORE the other connections are started
+	// (they take the check as before), and on every way out of this function.
+	boot := p.credPool.bootstrap()
+	defer boot.end()
 	err := spawnConn0()
 	for attempt := 1; err != nil && attempt < maxBootstrapAttempts; attempt++ {
 		var captchaErr *CaptchaRequiredError
@@ -1082,6 +1096,7 @@ func (p *Proxy) startConnections() error {
 			log.Printf("proxy: bootstrap attempt %d/%d succeeded", attempt+1, maxBootstrapAttempts)
 		}
 	}
+	boot.end()
 
 	if err != nil {
 		// Diagnostic: when bootstrap exhausts because pool has zero
@@ -2125,6 +2140,15 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 		established := p.ups.since(connIdx, start)
 		if established {
 			floor.reset()
+			// … and the run of SHORT failures: "consecutive" ends at a session
+			// that came up, however it ended. The count was reset only by a
+			// path change, a dormancy, or an ERROR behind five minutes — and a
+			// session that ran returns nil (a kill, a restart), so failures a
+			// whole session apart added up: a phone, 2026-11-18 — a connection
+			// whose third set-up failure of the run came behind a twelve-minute
+			// session slept 35 s ("3 consecutive short failures") while the
+			// other thirty-nine carried the tunnel.
+			shortFailures = 0
 		}
 		// A restart WE asked for (a path-up) ended this session, not the
 		// path: no failure count, no dormancy, a sub-second stagger so the
@@ -2486,6 +2510,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	// allocation given back, by which the lease is released behind the relay's
 	// second (relayjoin.go, seatcool.go).
 	var leg relayLeg
+	leg.ready = make(chan struct{})
 	leg.gave.watch(connCancel, connIdx, p.config.UseUDP) // a session dead at the relay is ended at once — outofreach.go
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
@@ -2516,7 +2541,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	// The relay leg runs in a goroutine of its own and is JOINED before this
 	// session returns (relayjoin.go). On its exit it always cancels the session:
 	// without TURN there's no DTLS transport, so the conn is dead either way.
-	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, connCancel)
+	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, sessGen, connCancel)
 	// Registered BEHIND the credential's release above, so it runs BEFORE it, and
 	// ahead of every return below — the early ones too: the session gives its
 	// credential back, and its connection re-dials, only after the relay leg's
@@ -2524,8 +2549,16 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	defer p.joinRelayLeg(&leg, connCancel, connIdx)
 
 	// DTLS handshake — packets go through conn1 → conn2 → TURN relay → peer
+	// Start its deadline only after the TURN leg has permission to send.
+	select {
+	case <-leg.ready:
+	case <-connCtx.Done():
+	}
 	dtlsStart := time.Now()
-	dtlsConn, err := dialDTLS(connCtx, conn1, p.peer)
+	wakeEpoch := p.wakeEpoch.Load()
+	dtlsConn, err, observation := p.dialDTLS(connCtx, conn1)
+	observation.suspended = observation.suspended || p.wakeEpoch.Load() != wakeEpoch
+	p.notePeerHandshake(sessCtx, connIdx, sessGen, turnAddr, observation, err)
 	if err != nil {
 		connCancel()
 		select {
@@ -3017,7 +3050,7 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 	})
 
 	// allowCaptchaBlock=false — see runDTLSSession's matching comment.
-	turnAddr, creds, credSlot, _, err := p.resolveTURNAddr(sessCtx, connIdx, false)
+	turnAddr, creds, credSlot, sessGen, err := p.resolveTURNAddr(sessCtx, connIdx, false)
 	if err != nil {
 		return err
 	}
@@ -3034,7 +3067,7 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 	// returns — behind the credential's release above, so ahead of it
 	// (relayjoin.go). The reconnect loop below starts the next one through the
 	// same leg.
-	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, nil)
+	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, sessGen, nil)
 	defer p.joinRelayLeg(&leg, connCancel, connIdx)
 
 	if readyCh != nil && !*signaled {
@@ -3083,7 +3116,7 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 					return
 				}
 				// allowCaptchaBlock=false — see runDTLSSession's matching comment.
-				newAddr, newCreds, newSlot, _, err := p.resolveTURNAddr(sessCtx, connIdx, false)
+				newAddr, newCreds, newSlot, newGen, err := p.resolveTURNAddr(sessCtx, connIdx, false)
 				if err != nil {
 					retries++
 					select {
@@ -3095,7 +3128,7 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 				}
 				credSlot = newSlot
 				currentSlot, currentCreds, currentAddr = newSlot, newCreds, newAddr
-				next, started := p.goRunTURN(connCtx, &leg, newAddr, newCreds, conn2, connIdx, newSlot, nil)
+				next, started := p.goRunTURN(connCtx, &leg, newAddr, newCreds, conn2, connIdx, newSlot, newGen, nil)
 				if !started {
 					return // the session is ending: nothing is started behind its join
 				}
@@ -3197,10 +3230,11 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	defer conn1.Close()
 	defer conn2.Close()
 
-	turnAddr, creds, credSlot, _, err := p.resolveTURNAddr(sessCtx, connIdx, false)
+	turnAddr, creds, credSlot, sessGen, err := p.resolveTURNAddr(sessCtx, connIdx, false)
 	if err != nil {
 		return err
 	}
+	attempt := time.Now() // when this attempt on the relay began — what its success is dated by (peerrefused.go)
 	// The lease is the pair (slot, credential) — see runDTLSSession.
 	currentSlot, currentCreds, currentAddr := credSlot, creds, turnAddr
 	// The relay leg this session starts below. It also carries the note of the
@@ -3215,7 +3249,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	// rebuilds it, and the relay leg is JOINED before this session returns —
 	// behind the credential's release above, so ahead of it, and ahead of every
 	// return below, the early ones too (relayjoin.go).
-	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, connCancel)
+	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, sessGen, connCancel)
 	defer p.joinRelayLeg(&leg, connCancel, connIdx)
 
 	// WRAP-A obfuscation around the DTLS-transport end of the pipe, then a
@@ -3275,6 +3309,11 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	p.signalBootstrapDone(nil)
 
 	p.noteSessionUp(connIdx) // the retry floor's evidence that the network works — retryfloor.go
+	// The SERVER answered through this relay — DTLS and its GETCONF: the pool
+	// is told, as the DTLS family tells it from its handshake. This transport
+	// can SET the relay's peer mark (the refusal met inside the first write),
+	// so it is also the one to clear it (peerrefused.go).
+	p.relayCarriedPeer(sessCtx, connIdx, sessGen, turnAddr, attempt)
 	log.Printf("proxy: [conn %d, cred %d] WRAP-A+TURN session established (getconf ok)", connIdx, credSlot)
 
 	if connIdx >= 0 && connIdx < len(p.lastPongTimes) {
@@ -3487,7 +3526,7 @@ func addrFamilyFor(peer *net.UDPAddr) turn.RequestedAddressFamily {
 // Runs until the relay fails or ctx is cancelled. No forced lifetime —
 // the pion/turn client handles allocation refresh automatically.
 // conn2's deadline is reset before returning so it can be reused.
-func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, conn2 net.PacketConn, connIdx int, slotIdx int, gave *gaveBack) error {
+func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, conn2 net.PacketConn, connIdx int, slotIdx int, generation uint64, gave *gaveBack, ready chan<- struct{}) error {
 	attempt := time.Now() // when this relay attempt began — the relay health's window (relayhealth.go)
 	turnUDPAddr, err := net.ResolveUDPAddr("udp", turnAddr)
 	if err != nil {
@@ -3532,7 +3571,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		Username:               creds.Username,
 		Password:               creds.Password,
 		RequestedAddressFamily: addrFamily,
-		LoggerFactory:          &turnLoggerFactory{proxy: p, slot: slotIdx, life: gave.lifeOf()},
+		LoggerFactory:          &turnLoggerFactory{proxy: p, slot: slotIdx, ear: gave.lifeOf().newEar()},
 	}
 
 	client, err := turn.NewClient(cfg)
@@ -3682,6 +3721,18 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		// Close: whichever of the two a late transaction meets, it ends.
 		client.Close()
 	})
+	quiesce := sync.OnceFunc(func() {
+		if !stopHook() {
+			<-hookDone
+		}
+	})
+	defer quiesce()
+	if ready != nil {
+		if err := client.CreatePermission(p.peer); err != nil {
+			return p.relayRefusedPeer(connIdx, turnAddr, attempt, fmt.Errorf("TURN create permission: %w", err))
+		}
+		close(ready)
+	}
 
 	var peerAddr atomic.Value
 
@@ -3769,6 +3820,11 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 				out = wireBuf[:wn]
 			}
 			if _, err = relayConn.WriteTo(out, p.peer); err != nil {
+				// pion asks for the permission INSIDE the first write to the peer:
+				// a session that starts this leg without the explicit request
+				// above (WRAP-A, direct) meets the relay's refusal HERE, and the
+				// pool hears it from here (peerrefused.go).
+				_ = p.relayRefusedPeer(connIdx, turnAddr, attempt, err)
 				if ctx.Err() == nil {
 					log.Printf("proxy: [conn %d] runTURN conn2→relay: WriteTo error: %v (ctx=%v)", connIdx, err, ctx.Err())
 				}
@@ -3808,13 +3864,22 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		// Plaintext destination buffer for unwrap. Sized for the same
 		// 1600-byte upper bound conn2 expects to see.
 		plain := make([]byte, 1600)
+		carried := false // the pool has been told that this leg's relay carries the peer
 		for {
-			n, _, err := relayConn.ReadFrom(buf)
+			n, from, err := relayConn.ReadFrom(buf)
 			if err != nil {
 				if ctx.Err() == nil {
 					log.Printf("proxy: [conn %d] runTURN relay→conn2: ReadFrom error: %v (ctx=%v)", connIdx, err, ctx.Err())
 				}
 				return
+			}
+			// The direct session has nothing above the relay that could say the
+			// SERVER answered through it: the peer's first datagram on this leg
+			// is that word — once a leg, with the leg's own hand-out and start
+			// (peerrefused.go). The other transports say it from their handshake.
+			if !carried && p.directMode() && isFromPeer(from, p.peer) {
+				carried = true
+				p.relayCarriedPeer(ctx, connIdx, generation, turnAddr, attempt)
 			}
 			payload := buf[:n]
 			if useWrap {
@@ -3868,9 +3933,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// for its lifetime (the user's review of 395). The hook is stopped, or
 	// waited for, before anything below touches a deadline.
 	turnCancel()
-	if !stopHook() {
-		<-hookDone
-	}
+	quiesce()
 	// Reset conn2 deadline so it can be reused by the next TURN session.
 	relayConn.SetDeadline(time.Time{})
 	conn2.SetDeadline(time.Time{})
@@ -4143,23 +4206,6 @@ var memstatsFastTicks atomic.Bool
 // being measured.
 func SetMemstatsFastTicks(on bool) { memstatsFastTicks.Store(on) }
 
-// innerTrafficLog controls the once-a-minute summary of the traffic the
-// phone's own apps meet inside the tunnel. Like memstatsFastTicks it is a
-// process-global diagnostic, read by the TUN wrappers and the minute tick;
-// switching it mid-session costs no reconnect.
-var innerTrafficLog atomic.Bool
-
-// SetInnerTrafficLog turns the inner traffic summary on or off.
-func SetInnerTrafficLog(on bool) {
-	innerTrafficLog.Store(on)
-	globalInnerTraffic.setOn(on)
-}
-
-// globalInnerTraffic is the process-global counter the TUN wrappers and the
-// minute tick share. The line is off by default, so an ordinary tunnel does
-// no per-packet header work.
-var globalInnerTraffic = newInnerTraffic()
-
 // memstatsCadence picks the tick interval, and is the ONLY thing that does.
 //
 // 🚨 It is a separate function so the rule is testable and so there is exactly
@@ -4256,6 +4302,7 @@ func (p *Proxy) logMemStatsLoop(ctx context.Context) {
 	var prevForced bool
 
 	dump := func(label string) {
+		peerTimeouts, peerMarks := p.credPool.peerHandshakeStats()
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		rssStr := "n/a"
@@ -4295,7 +4342,7 @@ func (p *Proxy) logMemStatsLoop(ctx context.Context) {
 		prevTxPkt = curTxPkt
 		prevRxPkt = curRxPkt
 
-		log.Printf("proxy: memstats %s rss=%s vm-internal=%s vm-external=%s vm-reusable=%s vm-compressed=%s sys=%s heap-alloc=%s heap-inuse=%s heap-idle=%s heap-released=%s stack=%s heap-objects=%d goroutines=%d numGC=%d tx-pkt=%d rx-pkt=%d rtpch-peak=%d sendch-peak=%d/%d sendch-block=%s/%d%s%s%s recvch-peak=%d/%d recvch-block=%s/%d%s%s",
+		log.Printf("proxy: memstats %s rss=%s vm-internal=%s vm-external=%s vm-reusable=%s vm-compressed=%s sys=%s heap-alloc=%s heap-inuse=%s heap-idle=%s heap-released=%s stack=%s heap-objects=%d goroutines=%d numGC=%d tx-pkt=%d rx-pkt=%d rtpch-peak=%d sendch-peak=%d/%d sendch-block=%s/%d%s%s%s recvch-peak=%d/%d recvch-block=%s/%d%s%s peer-hs-timeouts=%d peer-hs-marked=%d peer-hs-suspended=%d",
 			label,
 			rssStr,
 			internalStr,
@@ -4354,19 +4401,16 @@ func (p *Proxy) logMemStatsLoop(ctx context.Context) {
 			// that can see a packet waiting AFTER Write returned. 🚨 `sb`
 			// includes in-flight data by the SDK's own definition; read
 			// sockstats.go before quoting it.
-			p.sockStats.summary())
+			p.sockStats.summary(),
+			peerTimeouts,
+			peerMarks,
+			p.handshakeSuspended.Load())
 
 		// The downlink's own disorder, on its own line so it can be diffed
 		// field-for-field against server1's `reorder(uplink)` line — the two
 		// numbers only mean anything next to each other. Silent when no
 		// transport packet arrived in the interval. → rxreorder.go
 		downlinkReorder.dumpAndReset(time.Now())
-
-		// Inner traffic summary (once a minute, default off). Header-only
-		// counts of what the phone's apps met inside the tunnel.
-		if innerTrafficLog.Load() {
-			globalInnerTraffic.take(time.Now())
-		}
 
 		// Alloc-spike alert (build 140): if heap-alloc grew more than
 		// allocSpikeThreshold (5 MB) between ticks, emit a dedicated
@@ -4622,10 +4666,11 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGT"[exp])
 }
 
-func dialDTLS(ctx context.Context, transport net.PacketConn, peer *net.UDPAddr) (net.Conn, error) {
+// dialDTLS establishes a legacy DTLS connection over the ready TURN leg.
+func (p *Proxy) dialDTLS(ctx context.Context, transport net.PacketConn) (net.Conn, error, handshakeObservation) {
 	certificate, err := selfsign.GenerateSelfSigned()
 	if err != nil {
-		return nil, err
+		return nil, err, handshakeObservation{}
 	}
 	// CipherSuites order is chosen to overlap with Apple WebRTC's ClientHello
 	// (captured via Wireshark on a real VK call): c02b, c02f, c00a, c014 are
@@ -4652,9 +4697,10 @@ func dialDTLS(ctx context.Context, transport net.PacketConn, peer *net.UDPAddr) 
 			dtls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,      // 0xc014
 		},
 	}
-	dtlsConn, err := dtls.Client(transport, peer, config)
+	observed := &handshakePacketConn{PacketConn: transport}
+	dtlsConn, err := dtls.Client(observed, p.peer, config)
 	if err != nil {
-		return nil, err
+		return nil, err, handshakeObservation{}
 	}
 	// 15s timeout: shorter than the 30s default so the bootstrap retry
 	// loop (see startConnections) gets ~4 chances within ~90s instead of
@@ -4662,13 +4708,19 @@ func dialDTLS(ctx context.Context, transport net.PacketConn, peer *net.UDPAddr) 
 	// complete in ~50-300ms (see "DTLS HS" in stats), so 15s is plenty
 	// of headroom for slow networks while still failing fast on transient
 	// network breaks worth retrying.
-	hsCtx, hsCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer hsCancel()
-	if err := dtlsConn.HandshakeContext(hsCtx); err != nil {
-		dtlsConn.Close()
-		return nil, err
+	timeout := p.dtlsHandshakeTimeout
+	if timeout == 0 {
+		timeout = 15 * time.Second
 	}
-	return dtlsConn, nil
+	return observePeerHandshake(ctx, timeout, p.snapshotPeerTraffic, func(hsCtx context.Context, noteSend func()) (net.Conn, error) {
+		observed.observer.Store(&noteSend)
+		defer observed.observer.Store(nil)
+		if err := dtlsConn.HandshakeContext(hsCtx); err != nil {
+			_ = dtlsConn.Close()
+			return nil, err
+		}
+		return dtlsConn, nil
+	})
 }
 
 type connectedUDPConn struct {
@@ -4691,27 +4743,29 @@ type turnLoggerFactory struct {
 	// runDirectSession path). Loggers inherit it so per-slot auth-error
 	// attribution works when pion logs a 401/403 — see turnLogger.maybeFlagAuthError.
 	slot int
-	// life is what the SESSION whose client this factory logs for keeps of its
+	// ear is where this factory's client is heard by the SESSION that keeps its
 	// allocation's life at the relay — pion's lines are the only place a
-	// refresh's outcome is heard (outofreach.go). nil = no bookkeeping.
-	life *allocLife
+	// refresh's outcome is heard — as THIS client's word and no other's: one ear
+	// a client, made for it (allocLife.newEar, outofreach.go). nil = no
+	// bookkeeping.
+	ear *lifeEar
 }
 
 func (f *turnLoggerFactory) NewLogger(scope string) logging.LeveledLogger {
-	return &turnLogger{scope: scope, proxy: f.proxy, slot: f.slot, life: f.life}
+	return &turnLogger{scope: scope, proxy: f.proxy, slot: f.slot, ear: f.ear}
 }
 
 type turnLogger struct {
 	scope string
 	proxy *Proxy
 	slot  int
-	life  *allocLife
+	ear   *lifeEar
 }
 
 func (l *turnLogger) Trace(msg string)                          {}
 func (l *turnLogger) Tracef(format string, args ...interface{}) {}
 func (l *turnLogger) Debug(msg string) {
-	l.life.heardDebug(msg)
+	l.ear.heardDebug(msg)
 	if strings.Contains(msg, "efresh") || strings.Contains(msg, "lifetime") || strings.Contains(msg, "Lifetime") ||
 		strings.Contains(msg, "Failed to read") || strings.Contains(msg, "Failed to handle") || strings.Contains(msg, "Exiting loop") {
 		log.Printf("pion/%s: %s", l.scope, msg)
@@ -4719,7 +4773,7 @@ func (l *turnLogger) Debug(msg string) {
 }
 func (l *turnLogger) Debugf(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
-	l.life.heardDebug(msg)
+	l.ear.heardDebug(msg)
 	if strings.Contains(msg, "efresh") || strings.Contains(msg, "lifetime") || strings.Contains(msg, "Lifetime") || strings.Contains(msg, "ifetime") ||
 		strings.Contains(msg, "Failed to read") || strings.Contains(msg, "Failed to handle") || strings.Contains(msg, "Exiting loop") {
 		log.Printf("pion/%s: %s", l.scope, msg)
@@ -4731,27 +4785,27 @@ func (l *turnLogger) Warn(msg string) {
 	log.Printf("pion/%s: WARN: %s", l.scope, sanitizeLog(msg))
 	l.maybeCountTransientError(msg)
 	l.maybeFlagAuthError(msg)
-	l.life.heardError(msg)
+	l.ear.heardError(msg)
 }
 func (l *turnLogger) Warnf(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	log.Printf("pion/%s: WARN: %s", l.scope, sanitizeLog(msg))
 	l.maybeCountTransientError(msg)
 	l.maybeFlagAuthError(msg)
-	l.life.heardError(msg)
+	l.ear.heardError(msg)
 }
 func (l *turnLogger) Error(msg string) {
 	log.Printf("pion/%s: ERROR: %s", l.scope, sanitizeLog(msg))
 	l.maybeCountTransientError(msg)
 	l.maybeFlagAuthError(msg)
-	l.life.heardError(msg)
+	l.ear.heardError(msg)
 }
 func (l *turnLogger) Errorf(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	log.Printf("pion/%s: ERROR: %s", l.scope, sanitizeLog(msg))
 	l.maybeCountTransientError(msg)
 	l.maybeFlagAuthError(msg)
-	l.life.heardError(msg)
+	l.ear.heardError(msg)
 }
 
 // maybeCountTransientError bumps the per-Proxy silent-degradation counter when
@@ -4850,7 +4904,7 @@ func isAuthError(err error) bool {
 		return false
 	}
 	if isPeerRefused(err) {
-		return false // a 403 on the PERMISSION is the relay's policy about our peer, not a dead credential
+		return false // a 403 on the PERMISSION is the relay's policy about our peer, not a dead credential (peerrefused.go)
 	}
 	s := err.Error()
 	return strings.Contains(s, "error 401:") || strings.Contains(s, "error 403:")
@@ -5409,7 +5463,7 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 
 	// Set up TURN allocation and DTLS-SRTP handshake to the peer.
 	sessStart := time.Now()
-	srtpConn, err := p.setupSRTPSession(connCtx, turnAddr, creds, credSlot, connIdx, &gave)
+	srtpConn, err := p.setupSRTPSession(connCtx, turnAddr, creds, credSlot, connIdx, &gave, sessGen)
 	if err != nil {
 		// Mirror runDTLSSession's error attribution so quota / auth
 		// failures land on the correct slot.
@@ -5773,7 +5827,7 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 // (srtpSessionConn wrapper) whose Read/Write framing is RTP+SRTP and
 // whose Close tears down the SRTP wrapper, the relay allocation, the
 // TURN client, and the underlying control conn together.
-func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TURNCreds, credSlot, connIdx int, gave *gaveBack) (net.Conn, error) {
+func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TURNCreds, credSlot, connIdx int, gave *gaveBack, generation uint64) (net.Conn, error) {
 	attempt := time.Now() // when this relay attempt began — the relay health's window (relayhealth.go)
 	// Local control conn: UDP socket (UDP-control) or TCP dial wrapped
 	// in turn.NewSTUNConn (TCP-control). Mirrors tools/turn_srtp_test
@@ -5815,7 +5869,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		Realm:          "okcdn.ru",
 		Software:       "vk-turn-srtp",
 		// Custom factory (not pion's default LogLevelError) so SRTP-path TURN refresh/auth failures feed the silent-degradation watchdog + get sanitized, matching runTURN.
-		LoggerFactory: &turnLoggerFactory{proxy: p, slot: credSlot, life: gave.lifeOf()},
+		LoggerFactory: &turnLoggerFactory{proxy: p, slot: credSlot, ear: gave.lifeOf().newEar()},
 		// Match the relay family to the peer (see addrFamilyFor) — was
 		// hardcoded IPv4, which 443'd ("Peer Address Family Mismatch") on an
 		// IPv6 peer (e.g. a DNS name resolving to AAAA) — issue #39.
@@ -5912,9 +5966,19 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	log.Printf("proxy: [conn %d] TURN relay allocated: %s (RTT %dms, local=%s)",
 		connIdx, relayConn.LocalAddr(), allocDur.Milliseconds(), ctlConn.LocalAddr())
 
-	hsCtx, hsCancel := context.WithTimeout(ctx, srtpwrap.HandshakeTimeout)
-	srtpConn, err := srtpwrap.Client(hsCtx, relayConn, p.peer, &p.rtpChPeak)
-	hsCancel()
+	timeout := p.srtpHandshakeTimeout
+	if timeout == 0 {
+		timeout = srtpwrap.HandshakeTimeout
+	}
+	wakeEpoch := p.wakeEpoch.Load()
+	observed := &handshakePacketConn{PacketConn: relayConn}
+	srtpConn, err, observation := observePeerHandshake(ctx, timeout, p.snapshotPeerTraffic, func(hsCtx context.Context, noteSend func()) (net.Conn, error) {
+		observed.observer.Store(&noteSend)
+		defer observed.observer.Store(nil)
+		return srtpwrap.Client(hsCtx, observed, p.peer, &p.rtpChPeak)
+	})
+	observation.suspended = observation.suspended || p.wakeEpoch.Load() != wakeEpoch
+	p.notePeerHandshake(ctx, connIdx, generation, turnAddr, observation, err)
 	if err != nil {
 		abortSetup()
 		return nil, fmt.Errorf("srtp handshake: %w", err)

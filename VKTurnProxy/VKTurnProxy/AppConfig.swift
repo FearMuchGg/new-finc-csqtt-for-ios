@@ -159,8 +159,9 @@ struct AppSettings: Codable {
     /// set it but never carried it back out. Same Optional/nil-preserves
     /// pattern.
     var memstatsFastTicks: Bool? = nil
-    /// Inner traffic summary every minute (Settings › Advanced › Logging).
-    /// Same Optional/nil-preserve round-trip contract as memstatsFastTicks.
+    /// The inner traffic line's switch (Settings › Advanced › Logging).
+    /// Round-trips for the same reason as the one above; Optional, so an older
+    /// backup leaves the device's own setting alone.
     var innerTrafficLog: Bool? = nil
     /// VKAuth (non-anonymous cookie cred path) toggle. Round-trips in full
     /// backups so the preference is preserved. The cookies themselves are NEVER

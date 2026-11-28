@@ -245,7 +245,7 @@ func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, so
 		// holds a distinct (call, relay) bucket. Single-relay creds; NO captcha;
 		// NO anonymous fallback.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		creds, err := cookieCredForSlot(ctx, 0, nil, nil, nil) // the app's probe: VK's relay; the pool's slot 0 takes the override's first when a list is set
+		creds, err := cookieSeedCred(ctx) // the app's probe: VK's relay and every relay VK named with it; the pool's slot 0 takes the override's first when a list is set
 		cancel()
 		if err != nil {
 			if errors.Is(err, ErrCookieRejected) {
@@ -1209,6 +1209,21 @@ type credPool struct {
 	deadMintPause time.Duration
 	healthTimer   *time.Timer
 	healthWakeAt  time.Time
+
+	// Written by completed peer handshakes under mu and cleared on path changes.
+	// The bounded alternate reservation is consumed when its lease is handed out.
+	peerHandshakes map[int]peerHandshake
+	peerFailures   map[string]handshakeObservation
+	peerProbe      relayHandshakeProbe
+	// bootstraps counts the bootstraps under way — Proxy.startConnections'
+	// first connection, alone until it succeeds (beginBootstrap). While one
+	// is, a due peer recovery check stands back (peerRecoveryChoiceLocked).
+	bootstraps int
+
+	// Cumulative valid handshake deadlines and corroborated peer-path failures.
+	peerTimeouts uint64
+	peerMarks    uint64
+
 	// relayUsedAt (cookie mode): relay → the last moment a lease on it ended;
 	// the quota clock of the RELAY — see relayQuarantineUntilLocked.
 	relayUsedAt map[string]time.Time
@@ -1507,8 +1522,16 @@ func poolSizeForNumConns(n int) int {
 func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	cp.mu.Lock()
 	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
+		// The slot keeps its credential; the relays the seed names that nobody
+		// dials are still worth a slot each (cookie mode — seedsiblings.go).
+		siblings := cp.seedSiblingsLocked(creds)
 		cp.mu.Unlock()
 		log.Printf("credpool: seed for slot %d ignored — slot already has a fresh cred (likely loaded from disk)", slot)
+		if len(siblings) > 0 {
+			cp.seedSiblingsPlaced(siblings)
+			cp.saveToDisk()
+			cp.broadcastSlotAvailable()
+		}
 		return
 	}
 	for len(cp.pool) <= slot {
@@ -1519,8 +1542,12 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	// than the seed, we'll move it aside instead of dropping it — it
 	// might still become useful in 10 minutes. Slots vacated by the
 	// dedup pass below are good targets for the relocation.
+	// Cookie mode: the same credential on ANOTHER relay is another slot's
+	// content, not this seed's copy — the seed's own credential sits in a slot
+	// per relay VK named with it (seedsiblings.go), and a cached seed that is
+	// one of them must not overwrite its sibling on the other relay.
 	var displaced *credPoolEntry
-	if entry := cp.pool[slot]; entry.creds != nil && entry.creds.Username != creds.Username {
+	if entry := cp.pool[slot]; entry.creds != nil && (entry.creds.Username != creds.Username || cp.dialsAnotherRelayLocked(slot, creds)) {
 		copyEntry := entry
 		displaced = &copyEntry
 	}
@@ -1562,8 +1589,12 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	// draft-uberti-behave-turn-rest format (<expiry_unix>:<key_id>):
 	// VK never reissues the same key_id+expiry tuple to a different
 	// session, so equal usernames mean equal cred sets.
+	//
+	// 🚫 Not in cookie mode: there one credential sits in several slots, a
+	// relay each — two quotas, not a duplicate. What IS one there is a slot
+	// on the seed's RELAY, under whatever username: the pass below.
 	duplicates := 0
-	if creds != nil {
+	if creds != nil && cp.mode != credCacheModeCookie {
 		for i := range cp.pool {
 			if i == slot {
 				continue
@@ -1618,6 +1649,10 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 			}
 		}
 	}
+	// Cookie mode: the seed's credential on every other relay VK named with it
+	// that nobody dials — behind the dedup passes and the relocation above, so
+	// that whatever they left in place is found there (seedsiblings.go).
+	siblings := cp.seedSiblingsLocked(creds)
 	cp.mu.Unlock()
 	if creds != nil {
 		if exp, ok := parseCredExpiry(creds.Username); ok {
@@ -1651,6 +1686,7 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 		// subsequent kill snapshots reflect only this cred's history.
 		cp.authErrors[slot].Store(0)
 	}
+	cp.seedSiblingsPlaced(siblings)
 	cp.saveToDisk()
 	// Wake any conn parked in "no slot available" backoff: a fresh seed
 	// just placed a usable cred into the pool. Also covers the dedup-
@@ -1745,6 +1781,9 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		health:          newRelayHealth(),
 		cursor:          map[int]int{},
 		relayUsedAt:     map[string]time.Time{},
+
+		peerHandshakes: map[int]peerHandshake{},
+		peerFailures:   map[string]handshakeObservation{},
 	}
 	if cachePath != "" {
 		cp.loadFromDisk()
@@ -2205,8 +2244,59 @@ const connsPerSlot = 10
 // ceil(NumConns/connsPerSlot), so the pool survives more back-to-back
 // cascades before all-saturated. See open_improvement_compact_fill in
 // memory for the empirical context (build 87, 2026-05-14).
+// pickForHandOutLocked is the slot choice AND the address the slot is handed
+// out on, agreed: pickAcquireSlotLocked judges a slot on one relay (its
+// clock, its bench, its quota), and pickAddrLocked then names the address
+// with looks of its own at the clock — a reserved alternate's claim
+// (peerProbeChoiceLocked) can run out between the two, at its edge or with
+// the process frozen in between (the lock does not stop time), and the
+// address then falls back to the cursor's relay, which nobody judged: a
+// stand, 2026-11-18 — ten seats on the main relay, the alternate free, the
+// claim run out between the looks, an eleventh seat on the main relay.
+// 🚫 An address that is not the judged one is handed out only if the slot
+// can seat the connection ON IT; otherwise the choice is made once more —
+// time only goes forward, so the second choice sees what the pick saw.
+// ok=false: a slot, and nothing to dial on it (the caller parks).
+func (cp *credPool) pickForHandOutLocked(connIdx, ownSlot int, logSkips bool) (slot int, addr, kind string, ok bool) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var judged string
+		slot, judged, kind = cp.pickAcquireSlotLocked(connIdx, ownSlot, logSkips && attempt == 0)
+		if slot < 0 {
+			return -1, "", "", false
+		}
+		addr, ok = cp.pickAddrLocked(slot, connIdx)
+		if !ok || addr == judged || cp.seatableOnLocked(slot, addr) {
+			return slot, addr, kind, ok
+		}
+	}
+	return -1, "", "", false
+}
+
+// seatableOnLocked: slot's credential may seat one more connection on relay
+// now — its clock there has run out, it is not benched there, and it has
+// room there (what pickAcquireSlotLocked's eligible asks of the relay it
+// judges a slot on). Caller holds cp.mu.
+func (cp *credPool) seatableOnLocked(slot int, relay string) bool {
+	return cp.freshOnLocked(slot, relay) && !time.Now().Before(cp.markLocked(slot, relay)) && cp.roomOnLocked(slot, relay)
+}
+
 func (cp *credPool) pickAcquireSlotLocked(connIdx, ownSlot int, logSkips bool) (int, string, string) {
 	now := time.Now()
+	if slot, addr, ok := cp.peerProbeChoiceLocked(connIdx); ok {
+		return slot, addr, "peer handshake probe"
+	}
+	// A due recovery check goes to whoever asks first, ahead of the ordinary
+	// choice — except while a bootstrap is under way: there it is the LAST
+	// resort, taken only when no slot has anything else for this connection
+	// (in cookie mode a slot has ONE relay, so "the slot has another relay"
+	// — peerRecoveryChoiceLocked's own rule — does not cover a marked slot
+	// beside a healthy one).
+	boot := cp.bootstraps > 0
+	if !boot {
+		if slot, addr, _ := cp.peerRecoveryChoiceLocked(-1); slot >= 0 {
+			return slot, addr, "peer recovery probe"
+		}
+	}
 
 	// Priority 1: ownSlot, unconditionally preferred when usable.
 	if cp.isFreshLocked(ownSlot) && !cp.usableLocked(ownSlot) && logSkips {
@@ -2318,6 +2408,11 @@ func (cp *credPool) pickAcquireSlotLocked(connIdx, ownSlot int, logSkips bool) (
 		}
 	}
 	if len(slots) == 0 {
+		if boot {
+			if slot, addr, _ := cp.peerRecoveryChoiceLocked(-1); slot >= 0 {
+				return slot, addr, "peer recovery probe"
+			}
+		}
 		return -1, "", ""
 	}
 	i := cp.cursor[connIdx] % len(slots)
@@ -2400,11 +2495,10 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 	// onto already-active slots) instead of first-by-index. See
 	// pickAcquireSlotLocked for the selection logic + rationale (each
 	// path event marks fewer slots when conns cluster).
-	if slot, _, kind := cp.pickAcquireSlotLocked(connIdx, ownSlot, true); slot >= 0 {
+	if slot, addr, kind, ok := cp.pickForHandOutLocked(connIdx, ownSlot, true); slot >= 0 {
 		// The ADDRESS is chosen now, for this connection (credpool_relay.go):
 		// the override list's or VK's, the one the pick was judged on — the
 		// unmarked candidate at the connection's cursor (or a re-try's claim).
-		addr, ok := cp.pickAddrLocked(slot, connIdx)
 		if !ok { // no address after all (a re-try's claim ran out between the two looks): no seat, a park
 			park := cp.relayParkLocked(connIdx, slot)
 			cp.mu.Unlock()
@@ -2423,6 +2517,8 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 			tag = "fallback compact-fill"
 		case "unlimited relay":
 			tag = "the relay without a quota"
+		case "peer handshake probe", "peer recovery probe":
+			tag = kind
 		default: // "fresh"
 			tag = "fallback fresh slot"
 		}
@@ -2636,8 +2732,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 		} else {
 			cp.noteVKAnsweredLocked(fetchStart)
 			if !cp.health.hasCandidate(cp.candidatesForSlot(-1, creds)) {
-				if got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0); got >= 0 {
-					_ = cp.noteMintLocked(got)
+				if got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0); got >= 0 && !cp.noteMintLocked(got) {
 					wake := cp.slotAvailableCh
 					cp.mu.Unlock()
 					cp.saveToDisk()
@@ -2730,8 +2825,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 	// filled a slot during our fetch window, prefer the most-active
 	// one. logSkips=false because Phase 1's initial scan already
 	// emitted any per-slot "VK-saturated" lines for these slots.
-	if slot, _, kind := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
-		dial, ok := cp.pickAddrLocked(slot, connIdx) // the same choice as every hand-out: the override's, the health's
+	if slot, dial, kind, ok := cp.pickForHandOutLocked(connIdx, ownSlot, false); slot >= 0 { // the same choice as every hand-out: the override's, the health's
 		if !ok {
 			park := cp.relayParkLocked(connIdx, slot)
 			cp.mu.Unlock()

@@ -87,6 +87,7 @@ type csqttConfig struct {
 	VKLink                  string              `json:"vk_link"`
 	NumConns                int                 `json:"num_conns"`
 	UseUDP                  bool                `json:"use_udp"`
+	InnerTrafficLog         bool                `json:"inner_traffic_log"`    // the once-a-minute inner traffic line (pkg/proxy/innertraffic.go); absent = off
 	BoundedWrites           bool                `json:"csqtt_bounded_writes"` // pkg/csqtt/stall.go; absent = the unbounded write
 	TurnServer              string              `json:"turn_server"`
 	TurnPort                string              `json:"turn_port"`
@@ -97,7 +98,7 @@ type csqttConfig struct {
 		Address   string   `json:"address"`
 		Username  string   `json:"username"`
 		Password  string   `json:"password"`
-		Addresses []string `json:"addresses,omitempty"`
+		Addresses []string `json:"addresses,omitempty"` // as the native bridge's
 	} `json:"seeded_turn"`
 	UseCookieAuth      bool `json:"use_cookie_auth"`
 	ForceLegacyCaptcha bool `json:"force_legacy_captcha"`
@@ -357,6 +358,8 @@ func (a *csqttPoolAdapter) creds(ctx context.Context, workerID int) (csqtt.Crede
 			var allocated atomic.Bool
 			var madeAt atomic.Int64               // when the relay accepted the allocation, wall clock
 			var outOfReach atomic.Pointer[string] // why the relay did not confirm the deallocate, if it did not
+			var dialBegan atomic.Int64            // when this lease's dial began (Allocated says it)
+			stamp := a.pool.HandStamp(idx)        // THIS hand-out's: what the lease reports later is about it
 			return csqtt.Credential{
 				TURNCredentials: csqtt.TURNCredentials{Username: creds.Username, Password: creds.Password, Address: addr},
 				// A worker releases its lease right behind closing its relay — the
@@ -383,10 +386,15 @@ func (a *csqttPoolAdapter) creds(ctx context.Context, workerID int) (csqtt.Crede
 				Failed: func(err error, began time.Time) { a.refused(workerID, idx, slot, creds, addr, began, err) },
 				Allocated: func(began time.Time) {
 					madeAt.Store(a.wallNow().UnixNano())
+					dialBegan.Store(began.UnixNano())
 					allocated.Store(true)
 					a.pool.NoteAllocatedAt(slot, creds, addr, began)
 				},
 				OutOfReach: func(why string) { outOfReach.Store(&why) },
+				// The session is up: the server answered through this relay. A
+				// relay marked for refusing the server (refused, below) has passed
+				// its recovery check — the mark goes, as it does for native.
+				Established: func() { a.pool.NotePeerUp(idx, stamp, addr, time.Unix(0, dialBegan.Load())) },
 			}, nil
 		}
 		if terminal := csqttTerminalCredError(err); terminal != nil {
@@ -422,10 +430,11 @@ func (a *csqttPoolAdapter) refused(workerID, connIdx, slot int, creds *proxy.TUR
 	case proxy.IsRelayUnanswered(err):
 		a.pool.NoteRelayUnanswered(connIdx, slot, creds, addr, attempt, err)
 	case proxy.IsPeerRefused(err):
-		// The relay answered CreatePermission for the csqtt server with a
-		// refusal — its own word that it will not relay to this peer. Mark it
-		// at once, before the auth case: a 403 on the permission is not a
-		// dead credential.
+		// The relay answered the dial's CreatePermission for the csqtt server
+		// with a refusal: its own word that it will not relay to this peer —
+		// the pool marks it at once and the worker's next credential names
+		// another relay (proxy's peerrefused.go). Before the auth case: a 403
+		// on the permission is no dead credential.
 		a.pool.NotePeerRefused(connIdx, addr, attempt)
 	case proxy.IsQuotaError(err):
 		cd := a.pool.MarkSaturated(slot, creds, addr)
@@ -502,6 +511,9 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 		log.Printf("csqttStart: server (peer_addr) and csqtt_password are required")
 		return -2
 	}
+	// The inner traffic line is the process's, as on the native path: this
+	// start says what the profile asks for, on or off.
+	proxy.SetInnerTrafficLog(cfg.InnerTrafficLog)
 	gen25, known := csqttGeneration(cfg.Generation)
 	if !known {
 		log.Printf("csqttStart: refused — the config names a protocol generation this build does not know: %q", cfg.Generation)
@@ -540,6 +552,8 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 	}
 	var seed *proxy.TURNCreds
 	if cfg.SeededTURN != nil && cfg.SeededTURN.Address != "" {
+		// The seed has always named its own relay in Addresses here; the app's
+		// list, when it sends one, follows it.
 		seed = proxy.SeedCreds(cfg.SeededTURN.Address, cfg.SeededTURN.Username, cfg.SeededTURN.Password,
 			append([]string{cfg.SeededTURN.Address}, cfg.SeededTURN.Addresses...))
 		log.Printf("csqttStart: using pre-fetched TURN creds (addr=%s)", seed.Address)
@@ -833,6 +847,7 @@ func (e *csqttEntry) pumpUp(dev packetDevice, client csqttClient) {
 		}
 		pkt := bufs[0][csqttTunOffset : csqttTunOffset+sizes[0]]
 		e.tunIn.Add(1)
+		proxy.ObserveInnerOut(pkt)
 		if err := client.WritePacket(pkt); err != nil {
 			e.sendErr.Add(1)
 		}
@@ -853,6 +868,7 @@ func (e *csqttEntry) pumpDown(dev packetDevice, client csqttClient) {
 			e.tunTooBig.Add(1)
 			continue
 		}
+		proxy.ObserveInnerIn(p)
 		copy(wbuf[csqttTunOffset:], p)
 		if _, err := dev.Write([][]byte{wbuf[:csqttTunOffset+len(p)]}, csqttTunOffset); err != nil {
 			if e.ctx.Err() == nil {
@@ -1017,9 +1033,10 @@ func csqttLine(c csqttClient, tunIn, tunOut int64) string {
 	return csqttStatsLine(c.Stats(), tunIn, tunOut)
 }
 
-// csqttWireLine is the tick's second line for a client that measures the
-// wire (2.5's adapter). A take starts the next stretch, so the path-event
-// snapshot and the stop must NOT call this — only the minute tick does.
+// csqttWireLine is the tick's second line: the rhythm on the wire since the
+// tick before, for a client that measures it (2.5's adapter); "" for one that
+// does not. The tick's alone — the measure is a take, and the path-event
+// snapshot and the stop must not start its next stretch.
 func csqttWireLine(c csqttClient) string {
 	if own, ok := c.(interface{ WireLine() string }); ok {
 		return own.WireLine()

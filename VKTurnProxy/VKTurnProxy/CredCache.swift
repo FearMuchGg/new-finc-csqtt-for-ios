@@ -157,7 +157,9 @@ enum CredCache {
     /// App Group container path matching SharedLogger's vpn.log directory
     /// and the Go-side `filepath.Dir(logFilePath) + "/creds-pool.json"`.
     static var cacheURL: URL? {
-        AppGroup.containerURL?.appendingPathComponent("creds-pool.json")
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.com.vkturnproxy.app"
+        )?.appendingPathComponent("creds-pool.json")
     }
 
     /// Loads the cache and returns the first valid cred (any slot), or

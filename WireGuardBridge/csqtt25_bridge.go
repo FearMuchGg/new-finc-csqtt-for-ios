@@ -208,6 +208,11 @@ func (a *csqtt25Client) dialer(server *net.UDPAddr, transport string,
 		if n, ok := conn.(interface{ noteLease(time.Duration) }); ok {
 			n.noteLease(began.Sub(asked))
 		}
+		// The session established — the server answered through this relay — is
+		// told to the lease, as the 2.1.9 worker tells it (Credential.Established).
+		if n, ok := conn.(interface{ onReady(func()) }); ok && cred.Established != nil {
+			n.onReady(cred.Established)
+		}
 		// A relay that says it has no allocation for this stream's socket ends
 		// the stream by itself (csqtt25_noalloc.go); whose stream it was is said
 		// here, where the worker is known.
@@ -284,9 +289,14 @@ func (a *csqtt25Client) StatsLine(tunIn, tunOut int64) string {
 		s.NoStream, s.AuthFailures, s.FragsTx, s.FragsRx, a.dropped.Load(), tunIn, tunOut)
 }
 
-// WireLine is the minute's rhythm on the wire: datagrams written and heard
-// since the last take, the longest quiet stretch and how many passed the
-// floor. It TAKES the measure, so only the once-a-minute tick calls it.
+// WireLine is the minute's rhythm on the wire, in words: how many datagrams the
+// streams wrote and heard since the line before, the longest stretch without
+// one, and how many stretches of csqtt25.QuietFloor and more there were — what
+// a phone's radio and its sleep see of an idle tunnel, which the counters do
+// not say. 🚨 It TAKES the measure (csqtt25.Client.WireQuiet): the next line's
+// stretch begins here, so it has one caller — the once-a-minute tick
+// (csqttWireLine) — and is never part of the counters' line, which a path
+// event and the stop print too.
 func (a *csqtt25Client) WireLine() string {
 	q := a.eng.WireQuiet()
 	return fmt.Sprintf("csqtt25: wire, the last %v: %d datagram(s) out, %d in; the longest stretch without one %v, %d of %v and more",

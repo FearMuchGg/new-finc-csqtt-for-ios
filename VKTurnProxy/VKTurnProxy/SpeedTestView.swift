@@ -83,7 +83,9 @@ struct SpeedTestView: View {
                 }
                 Stepper("Duration: \(durationSec) s", value: $durationSec, in: 5...60, step: 5)
                 Toggle("Research mode", isOn: $research)
-                Text("Research mode discards a warm-up and reports the raw figure — confirmed bytes over the time they actually took — so runs at different thread counts can be compared.")
+                Text("Research mode discards a warm-up and reports the raw figure — "
+                     + "confirmed bytes over the time they actually took — so runs at "
+                     + "different thread counts can be compared.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

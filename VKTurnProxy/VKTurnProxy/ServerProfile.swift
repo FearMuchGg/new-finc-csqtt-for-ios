@@ -15,22 +15,6 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var serverName: String = "Server1"
 
-    /// Which subscription produced this server, if any. nil = created by hand.
-    /// A profile from a subscription is MANAGED: the subscription refresh owns
-    /// its settings and may remove it when the provider drops the server.
-    var subscriptionId: UUID? = nil
-    /// Stable identity inside one subscription — the normalized connection
-    /// link. Refresh merges by THIS, never by name or index: names are display
-    /// strings and providers reorder servers freely.
-    var remoteKey: String? = nil
-
-    /// The VK call link this server was imported with. The tunnel still reads
-    /// the GLOBAL `vkLink` key at connect time, but a subscription's servers
-    /// each carry their own hash — activating one must put ITS link into that
-    /// global key, or the session would use the previous server's call.
-    /// Empty on hand-made profiles, which keep whatever global link is set.
-    var vkLink: String = ""
-
     // WireGuard identity — used by SRTP / SRTP-WRAP / SRTP-WRAP-S. Unused by
     // SRTP-WRAP-A, whose WG keys are minted by the server via GETCONF.
     var privateKey: String = ""
@@ -103,6 +87,13 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     /// plain csqtt:// link (init(link:)), a backup (ServerSettings.apply).
     var csqttGeneration: String = ""
 
+    // Подписка: сервер, созданный подпиской, помнит её id и стабильный ключ
+    // своей ссылки. По этим двум полям обновление подписки заменяет профиль
+    // на месте, а не плодит дубликаты. У сервера, созданного вручную, оба
+    // поля пустые — так меню и понимает, что это «ручной» сервер.
+    var subscriptionId: UUID? = nil
+    var remoteKey: String? = nil
+
     /// Human-readable transport mode, matching the ServerMode picker labels.
     /// Used in log lines and import confirmations.
     var modeLabel: String {
@@ -124,7 +115,6 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     /// from `init(from:)` silently decodes as its default.
     enum CodingKeys: String, CodingKey {
         case id, serverName
-        case subscriptionId, remoteKey, vkLink
         case privateKey, peerPublicKey, presharedKey, tunnelAddress, peerAddress
         case dnsServers, numConnections, credPoolCooldownSeconds, turnServerOverride
         case useUDP, useDTLS
@@ -134,6 +124,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
         case useCsqtt, csqttPassword, csqttDeviceID
         case csqttBoundedWrites
         case csqttGeneration
+        case subscriptionId, remoteKey
     }
 }
 
@@ -153,9 +144,6 @@ extension ServerProfile {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let v = try c.decodeIfPresent(UUID.self, forKey: .id) { id = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .serverName) { serverName = v }
-        if let v = try c.decodeIfPresent(UUID.self, forKey: .subscriptionId) { subscriptionId = v }
-        if let v = try c.decodeIfPresent(String.self, forKey: .remoteKey) { remoteKey = v }
-        if let v = try c.decodeIfPresent(String.self, forKey: .vkLink) { vkLink = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .privateKey) { privateKey = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .peerPublicKey) { peerPublicKey = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .presharedKey) { presharedKey = v }
@@ -184,6 +172,10 @@ extension ServerProfile {
         // 2.5 could not be chosen then. (Behind useCsqtt's own line above.)
         if let v = try c.decodeIfPresent(String.self, forKey: .csqttGeneration) { csqttGeneration = v }
         else if useCsqtt { csqttGeneration = CsqttGeneration.v219 }
+        // Подписка появилась позже остальных полей: старые сохранения её не
+        // содержат, и это нормально — такой сервер считается ручным.
+        if let v = try c.decodeIfPresent(UUID.self, forKey: .subscriptionId) { subscriptionId = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .remoteKey) { remoteKey = v }
     }
 }
 
@@ -200,7 +192,6 @@ extension ServerProfile {
     init(link s: ConnectionSettings) {
         self.init()
         serverName = s.serverName?.trimmingCharacters(in: .whitespaces) ?? ""
-        if !s.vkLink.isEmpty { vkLink = s.vkLink }
         if let v = s.privateKey { privateKey = v }
         if let v = s.peerPublicKey { peerPublicKey = v }
         if let v = s.presharedKey { presharedKey = v }
@@ -290,6 +281,9 @@ struct ServerSettings: Codable {
     var csqttDeviceID: String? = nil
     var csqttBoundedWrites: Bool? = nil
     var csqttGeneration: String? = nil
+    /// Подписка этого сервера. Необязательные, чтобы старый бэкап читался.
+    var subscriptionId: UUID? = nil
+    var remoteKey: String? = nil
 
     init(_ p: ServerProfile) {
         serverName = p.serverName
@@ -318,6 +312,8 @@ struct ServerSettings: Codable {
         csqttDeviceID = p.csqttDeviceID
         csqttBoundedWrites = p.csqttBoundedWrites
         csqttGeneration = p.csqttGeneration.isEmpty ? nil : p.csqttGeneration
+        subscriptionId = p.subscriptionId
+        remoteKey = p.remoteKey
     }
 
     /// Rebuild a profile, filling every absent field with the ServerProfile
@@ -350,6 +346,8 @@ struct ServerSettings: Codable {
         if let v = csqttDeviceID { p.csqttDeviceID = v }
         if let v = csqttBoundedWrites { p.csqttBoundedWrites = v }
         if let v = csqttGeneration { p.csqttGeneration = v }
+        if let v = subscriptionId { p.subscriptionId = v }
+        if let v = remoteKey { p.remoteKey = v }
         // A backup made before the field existed holds 2.1.9 servers.
         if p.useCsqtt && p.csqttGeneration.isEmpty { p.csqttGeneration = CsqttGeneration.v219 }
         return p

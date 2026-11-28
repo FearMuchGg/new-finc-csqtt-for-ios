@@ -190,7 +190,7 @@ type Client struct {
 	voided                                 atomic.Int64  // verdicts a wake word took back (tookBack)
 	voidSaid                               atomic.Uint64 // the wake epoch whose taken-back verdicts the log has been told of: once per word
 	wakeEpoch                              atomic.Uint64 // moved by Wake; every serve loop compares its own copy at each pass (a level, not an edge)
-	wire                                   wireClock    // the rhythm on the wire: every datagram written and heard notes itself here (wire.go)
+	wire                                   wireClock     // the rhythm on the wire: every datagram written and heard notes itself here (wire.go)
 }
 
 type worker struct {
@@ -1003,6 +1003,9 @@ func (w *worker) session() (readyAt time.Time, err error) {
 	readyAt = time.Now()
 	w.lastRx.Store(readyAt.UnixNano())
 	w.took.Store(&streamSetup{began: began, ready: readyAt, stages: stages}) // before ready: whoever counts this stream ready finds it
+	if n, ok := conn.(ReadyNoter); ok {
+		n.StreamReady()
+	}
 	w.ready.Store(true)
 	c.sessions.Add(1)
 	c.rallied()

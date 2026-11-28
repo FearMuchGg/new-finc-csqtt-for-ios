@@ -204,7 +204,7 @@ type ProxyConfig struct {
 		Address   string   `json:"address"`
 		Username  string   `json:"username"`
 		Password  string   `json:"password"`
-		Addresses []string `json:"addresses,omitempty"` // every relay VK returned with it (a fresh probe's)
+		Addresses []string `json:"addresses,omitempty"` // every relay VK returned with it (a fresh probe's); absent for a cached seed
 	} `json:"seeded_turn,omitempty"`
 
 	// ForceLegacyCaptcha, when true, makes GetVKCreds skip the captcha-free VK
@@ -226,9 +226,11 @@ type ProxyConfig struct {
 	// the live path, because turning it on must not cost a re-dial of the thirty sessions.
 	MemstatsFastTicks bool `json:"memstats_fast_ticks,omitempty"`
 
-	// InnerTrafficLog asks the Go side for the once-a-minute summary of what
-	// the phone's own traffic meets inside the tunnel (Settings › Advanced ›
-	// Logging). Off by default; carries through a reconnect.
+	// InnerTrafficLog turns on the once-a-minute line of what the phone's own
+	// traffic meets inside the tunnel (pkg/proxy/innertraffic.go: connections
+	// asked / answered / silent, DNS, other UDP — counts only). Diagnostic,
+	// default false. Carried here so it survives a reconnect;
+	// wgSetInnerTrafficLog below is the live path.
 	InnerTrafficLog bool `json:"inner_traffic_log,omitempty"`
 
 	// UplinkSynthMbit / UplinkSynthSec drive the paced synthetic uplink in
@@ -568,8 +570,9 @@ func wgAttachWireGuardImpl(id int32, goSettings string, tunFd int) int32 {
 	// time goes. It answers "is wireguard-go starved or slow?", which is the
 	// one question left about the ~22 Mbit/s upload ceiling.
 	tunDev = proxy.WrapTUNForStats(tunDev)
-	// Inner traffic summary (Settings › Advanced › Logging, default off).
-	// Transparent unless the toggle is on.
+	// And let the inner traffic line see every packet where it passes the TUN,
+	// both ways — see pkg/proxy/innertraffic.go. Transparent too; with the line
+	// off (the default) a packet costs one atomic load.
 	tunDev = proxy.WrapTUNForInner(tunDev)
 
 	logger := device.NewLogger(device.LogLevelVerbose, "(wireguard-turn) ")
@@ -1072,6 +1075,12 @@ func wgSetMemstatsFastTicks(enabled C.int32_t) {
 	proxy.SetMemstatsFastTicks(enabled != 0)
 }
 
+// Turns the once-a-minute inner traffic line on or off in THIS process, without
+// a reconnect — every transport: the native device and the csqtt pumps show
+// their packets to the same counter. Called by the extension when the app sends
+// `set_inner_traffic:`, and by both start paths from their config's
+// inner_traffic_log.
+//
 //export wgSetInnerTrafficLog
 func wgSetInnerTrafficLog(enabled C.int32_t) {
 	proxy.SetInnerTrafficLog(enabled != 0)
@@ -1189,10 +1198,10 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 		resp["turn_address"] = creds.Address
 		resp["turn_username"] = creds.Username
 		resp["turn_password"] = creds.Password
+		// EVERY relay VK returned with the credential, not only the first: the
+		// app hands them back in seeded_turn.addresses, and the pool's seed can
+		// then fail over on a cold cache (proxy.SeedCreds).
 		if len(creds.Addresses) > 0 {
-			// Every relay VK returned with this credential, not only the
-			// first. The app hands the list back in seeded_turn.addresses,
-			// so a cold pool has another relay to move to.
 			resp["turn_addresses"] = creds.Addresses
 		}
 	}

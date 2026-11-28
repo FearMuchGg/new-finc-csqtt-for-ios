@@ -12,6 +12,8 @@ import SwiftUI
 
 struct SubscriptionsView: View {
     @ObservedObject private var store = SubscriptionStore.shared
+    /// Серверы подписки лежат в общем хранилище профилей.
+    @ObservedObject private var servers = ServerStore.shared
     @State private var showAdd = false
     @State private var url = ""
     @State private var name = ""
@@ -65,32 +67,36 @@ struct SubscriptionsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    // "conn" for the whole subscription. Choosing a number here
-                    // rewrites it on every server the subscription owns, at
-                    // once (SubscriptionStore.setNumConnections) — a provider
-                    // that ships one link per server is tuned in one place
-                    // instead of once per server. "Auto" hands each server back
-                    // to its own value on the next refresh.
-                    Menu {
-                        Button("Auto") { store.setNumConnections(sub.id, nil) }
-                        ForEach(connChoices, id: \.self) { n in
-                            Button("\(n)") { store.setNumConnections(sub.id, n) }
-                        }
-                    } label: {
-                        HStack {
-                            Text("Connections")
-                            Spacer()
-                            if let value = sub.numConnections {
-                                Text("\(value)")
+                    // По одному пункту на каждый сервер подписки: число
+                    // подключений задаётся для конкретного сервера, а не для
+                    // всей подписки. Значение применяется сразу и переживает
+                    // обновление — оно хранится на подписке по remoteKey.
+                    ForEach(servers.servers(for: sub.id)) { server in
+                        Menu {
+                            Button("Auto") {
+                                if let key = server.remoteKey {
+                                    store.setConnections(sub.id, remoteKey: key, value: nil)
+                                }
+                            }
+                            ForEach(connChoices, id: \.self) { n in
+                                Button("\(n)") {
+                                    if let key = server.remoteKey {
+                                        store.setConnections(sub.id, remoteKey: key, value: n)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text(server.serverName)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(server.numConnections)")
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                            } else {
-                                Text("Auto")
-                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
                             }
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
                         }
                     }
 

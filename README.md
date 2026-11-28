@@ -1,113 +1,39 @@
-# CSQTT for iOS — переработанный клиент
+# VK TURN Proxy — iOS
 
-Клон iOS-клиента `vk-turn-proxy-ios` (anton48 / cacggghp), переработанный под
-сервер **CSQTT 2.5**: новый визуальный слой в стиле **Liquid Glass**, тёмная и
-светлая темы, анимации, тактильный отклик, онбординг и русская локализация —
-при сохранении всей сетевой части (Go-мост, TURN, DTLS-SRTP, WRAP, csqtt 2.5).
+Приложение для iOS, разработанное в исследовательских и образовательных целях, которое реализует туннель (VPN) между клиентским устройством и сервером. 
 
-> Это отдельная папка в проекте **CSQTT 2.5.0**. Оригинал лежит рядом
-> (`../vk-turn-proxy-ios`) и не изменялся.
+Для построения туннеля могут быть использованы несколько разновидностей протоколов, общей частью которых является работа через [TURN relay](https://www.rfc-editor.org/info/rfc8656/). По умолчанию используются relay [ВКонтакте](https://vk.com), но можно задать другой TURN relay (или несколько) в настройках. Использование TURN relay как промежуточного звена позволяет приложению работать в том числе в условиях фильтрации трафика в корпоративной сети или у сотового провайдера.
 
-## Что переработано
+## Установка
 
-| Слой | Что сделано |
-|---|---|
-| Дизайн-система | токены цвета/радиусов/отступов, брендовый акцент, «жидкое стекло» на `.ultraThinMaterial` + спекулярный градиент, hairline-обводка и две тени (`Design/CSQTTTheme.swift`) |
-| Компоненты | орб статуса с дыханием, glass-плитки статистики, монограммы серверов, пустые состояния, скелетоны, inline-баннер ошибок (`Design/CSQTTComponents.swift`) |
-| Онбординг | три экрана при первом запуске, пропуск, прогресс-точки (`Design/CSQTTOnboarding.swift`) |
-| Главный экран | стеклянный статус, анимация переходов, haptics, числовые переходы, баннер ошибки вместо красной подписи |
-| Настройки | раздел «Внешний вид»: тема, стекло, анимации, haptics |
-| Live Activity | пульсация щита при подключении, оранжевая точка DIRECT в компактном острове, keyline в цвет маршрута |
-| Локализация | String Catalog: русский и английский (`Design/Localizable.xcstrings`) |
+Загрузите приложение TestFlight из AppStore на устройство, затем откройте на нем [ссылку](https://testflight.apple.com/join/ANm6cmDv). 
 
-Логика туннеля, Go-код (`pkg/`, `WireGuardBridge/`), скрипты сборки и тесты
-не переписывались: переработка касается представления.
+Так же, возможна самостоятельная загрузка IPA файла из раздела [Releases](https://github.com/anton48/vk-turn-proxy-ios/releases) на устройство. Но сначала потребуется подписать IPA сертификатом **платного** эккаунта разработчика ([это требование Apple для работы с VPN](https://developer.apple.com/help/account/reference/supported-capabilities-ios)). При загрузке такого IPA файла на устройство само подключение будет рабочим, но не будет работать статистика, сохранение TURN credentials и профайла, а логи будут очень ограниченными. При подписке сертификатом от бесплатного эккаунта приложение работать не будет.
 
-## Сборка
+## Документация
 
-### GitHub Actions (без подписи)
+[Как это работает](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#как-это-работает)
 
-Workflow `.github/workflows/ios-unsigned.yml` собирает на macOS:
+[Что необходимо для работы](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#что-необходимо-для-работы)
 
-1. Go-xcframework (`make -C WireGuardBridge xcframework`);
-2. приложение без подписи (`CODE_SIGNING_ALLOWED=NO`);
-3. артефакт **`VKTurnProxy-unsigned.ipa`** (zip с `Payload/VKTurnProxy.app`),
-   плюс `.app.zip`, dSYM и файлы entitlements.
+[Режимы работы](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#режимы-работы)
 
-Запуск: push в `main` или вручную (`workflow_dispatch`). Готовый `.ipa`
-скачивается из раздела **Actions → ios-unsigned → Artifacts**.
+[Настройки приложения](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#настройки-клиентского-приложения)
 
-### Локально (macOS)
+[Автоматические ссылки](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#автоматические-ссылки)
 
-```bash
-make -C WireGuardBridge xcframework
+[Backup/Restore](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#backuprestore)
 
-xcodebuild \
-  -project VKTurnProxy/VKTurnProxy.xcodeproj \
-  -scheme VKTurnProxy \
-  -configuration Release \
-  -sdk iphoneos \
-  -destination 'generic/platform=iOS' \
-  -derivedDataPath build/DerivedData \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-  build
-```
+[Капча](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#капча)
 
-Затем упаковать:
+[Ответы на частые вопросы, решение проблем](https://github.com/anton48/vk-turn-proxy-ios/blob/main/docs/setup.md#ответы-на-частые-вопросы-решение-проблем)
 
-```bash
-mkdir -p build/ipa/Payload
-cp -R build/DerivedData/Build/Products/Release-iphoneos/VKTurnProxy.app build/ipa/Payload/
-ditto -c -k --sequesterRsrc --keepParent build/ipa/Payload VKTurnProxy-unsigned.ipa
-```
+## Credits
 
-### Подпись
+Based on [vk-turn-proxy](https://github.com/cacggghp/vk-turn-proxy) by [cacggghp](https://github.com/cacggghp).
 
-`.ipa` собран без подписи. Для установки на устройство его нужно подписать
-(AltStore, Sideloadly, Esign, Xcode) сертификатом **платного** аккаунта
-разработчика: приложение содержит Network Extension (`PacketTunnel.appex`),
-а Apple требует для него профиль с capability **Network Extension** (и App
-Groups, если они используются). Entitlements лежат в артефакте:
+## License
 
-- `VKTurnProxy/VKTurnProxy/VKTurnProxy.entitlements`
-- `VKTurnProxy/PacketTunnel/PacketTunnel.entitlements`
+[GNU General Public License v3.0](LICENSE) (GPL-3.0) — as a derivative of [vk-turn-proxy](https://github.com/cacggghp/vk-turn-proxy) (GPL-3.0).
 
-## Структура
-
-```
-CSQTTiOS/
-├── VKTurnProxy/                 # Xcode-проект (app, PacketTunnel, widget)
-│   └── VKTurnProxy/
-│       ├── Design/              # новая косметика (единственная новая папка)
-│       │   ├── CSQTTTheme.swift
-│       │   ├── CSQTTComponents.swift
-│       │   ├── CSQTTOnboarding.swift
-│       │   └── Localizable.xcstrings
-│       └── …                    # существующие экраны (точечно переработаны)
-├── WireGuardBridge/             # Go-мост + xcframework
-├── pkg/                         # Go: csqtt 2.5, csqtt 2.1.9, TURN, speedtest
-├── tools/, third_party/, docs/  # как в оригинале
-├── ci/attach_design_files.py    # подключение Design/ к проекту (однократно)
-├── quick_link.py, go.mod, …
-└── .github/workflows/ios-unsigned.yml
-```
-
-## Отличия от оригинала
-
-- Оригинальный `vk-turn-proxy-ios` не изменялся; этот клон — самостоятельная
-  копия.
-- Новые Swift-файлы подключены в `project.pbxproj` и в target `VKTurnProxy`
-  (см. `ci/attach_design_files.py` — скрипт идемпотентен и проверяет файл).
-- Добавлена shared-схема `VKTurnProxy.xcscheme`, без неё `xcodebuild -scheme`
-  в CI не находит цель.
-- `Info.plist`: `CFBundleLocalizations = en, ru`.
-
-## Credits и лицензия
-
-Based on [vk-turn-proxy](https://github.com/cacggghp/vk-turn-proxy) by
-[cacggghp](https://github.com/cacggghp) and
-[vk-turn-proxy-ios](https://github.com/anton48/vk-turn-proxy-ios) by anton48.
-
-[GNU General Public License v3.0](LICENSE) (GPL-3.0) — как производная
-`vk-turn-proxy` (GPL-3.0). Файлы с заголовком `SPDX-License-Identifier`
-дополнительно доступны под указанной там лицензией; проект в целом — GPL-3.0.
+Files that carry an `SPDX-License-Identifier` header are additionally available under the license named there (e.g. MIT); the project as a whole is GPL-3.0.

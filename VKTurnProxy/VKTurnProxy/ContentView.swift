@@ -30,12 +30,6 @@ extension View {
 struct ContentView: View {
     @StateObject private var tunnel = TunnelManager.shared
 
-    /// Which bottom-tab is showing. On iOS 26 the SYSTEM `TabView` drives this
-    /// value; on iOS 15-18 the app's own capsule bar does. Screens are rebuilt
-    /// on a switch — Logs and Settings keep nothing worth preserving, and a
-    /// speed test is a deliberate action the user starts and stays with.
-    @State private var tab: CSQTTTab = .home
-
 
     // 🚨 THIS VIEW HOSTS THE `NavigationView`, SO IT SUBSCRIBES TO NOTHING BUT
     // THE TUNNEL. Re-rendering this body tears down whatever is pushed (build
@@ -52,147 +46,76 @@ struct ContentView: View {
     // live, used the new one. Reading the store at render time in a child
     // removes the class, not the case.
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                systemTabs
-            } else {
-                legacyTabs
-            }
-        }
-        .sheet(isPresented: $tunnel.captchaPending) {
-            if let urlStr = tunnel.captchaImageURL, let url = URL(string: urlStr) {
-                CaptchaWebView(
-                    url: url,
-                    captchaSID: tunnel.captchaSID ?? "",
-                    onSolved: { token in
-                        NSLog("[Captcha] Token received (%d chars), sending to tunnel", token.count)
-                        tunnel.solveCaptcha(answer: token)
-                    },
-                    onDismiss: {
-                        // Don't send fake answer — just dismiss the sheet.
-                        // The captcha will re-appear on next poll if not actually solved.
-                        NSLog("[Captcha] Sheet dismissed without token")
-                        tunnel.onCaptchaSheetDismissed()
-                        tunnel.captchaPending = false
-                        tunnel.captchaImageURL = nil
-                    },
-                    onLimitDetected: { tunnel.onCaptchaLimitDetected() },
-                    onCaptchaReady: { tunnel.onCaptchaReady() },
-                    onLog: { tunnel.logFromCaptchaView($0) },
-                    tunnel: tunnel
-                )
-            }
-        }
-        // VKAuth login during cookie pre-bootstrap (connect flow). Driven by
-        // tunnel.vkLoginPending; on result, resume awaitVKLogin().
-        .sheet(isPresented: $tunnel.vkLoginPending) {
-            VKAuthWebView { result in
-                tunnel.onVKLoginResult(result)
-            }
-        }
-        // The root consumer for tapped vkturnproxy:// links. A separate
-        // view so that its inbox observation cannot re-render this body.
-        // → ConnectionLinkImport.swift.
-        .background(ConnectionLinkImporter())
-    }
-
-    // MARK: - Tab bars
-
-    /// iOS 26 and later: the SYSTEM tab bar, and none of ours.
-    ///
-    /// Liquid Glass is the material of the functional layer, and a tab bar is
-    /// its canonical example; Apple's HIG states that standard components adopt
-    /// it automatically and asks for custom Liquid Glass to be used sparingly
-    /// (developer.apple.com/design/human-interface-guidelines/materials). The
-    /// bar in the reference — the floating capsule, the selection lens, the
-    /// content blurred through it — IS `TabView` on iOS 26. Drawing a look-alike
-    /// would re-implement the material instead of adopting it, so this branch
-    /// hands the bar to the system and does not render `CSQTTTabBar` at all.
-    @available(iOS 26.0, *)
-    private var systemTabs: some View {
-        TabView(selection: $tab) {
-            Tab(CSQTTTab.home.title, systemImage: CSQTTTab.home.icon, value: CSQTTTab.home) {
-                NavigationStack {
-                    homeTab
-                        .navigationTitle("VK Turn Proxy")
-                        .navigationBarTitleDisplayMode(.inline)
-                }
-            }
-            Tab(CSQTTTab.logs.title, systemImage: CSQTTTab.logs.icon, value: CSQTTTab.logs) {
-                NavigationStack { LogsView(tunnel: tunnel) }
-            }
-            Tab(CSQTTTab.speed.title, systemImage: CSQTTTab.speed.icon, value: CSQTTTab.speed) {
-                NavigationStack { SpeedTestView(tunnel: tunnel) }
-            }
-            Tab(CSQTTTab.settings.title, systemImage: CSQTTTab.settings.icon, value: CSQTTTab.settings) {
-                NavigationStack { SettingsView() }
-            }
-        }
-    }
-
-    /// iOS 15-18: the app's own capsule bar. Those releases neither draw a
-    /// Liquid Glass bar for us nor let the system bar be shaped into the
-    /// floating capsule, so the custom bar stays for them only.
-    private var legacyTabs: some View {
         NavigationView {
-            ZStack(alignment: .bottom) {
-                Group {
-                    switch tab {
-                    case .home: homeTab
-                    case .logs: LogsView(tunnel: tunnel)
-                    case .speed: SpeedTestView(tunnel: tunnel)
-                    case .settings: SettingsView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Reserve the floating bar's band INSIDE the safe area, once,
-                // for every tab: each scroll view then ends its content above
-                // the glass while the bar still draws over it.
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    Color.clear
-                        .frame(height: CSQTTTabBar.bandHeight)
-                        .accessibilityHidden(true)
-                }
+            // ScrollView is the safety net for very small screens
+            // (iPhone SE etc.). When the stats grid grows enough that
+            // it would push Logs/Settings below the visible area, the
+            // user can scroll instead of losing access to them. On
+            // larger screens the content fits without scrolling.
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Status indicator — compact size so the rest of the
+                    // controls stay visible on small screens.
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 44, height: 44)
+                        .shadow(color: statusColor.opacity(0.5), radius: 8)
+                        .padding(.top, 8)
 
-                CSQTTTabBar(selection: $tab)
+                    Text(statusText)
+                        .font(.headline)
+
+                    // Everything that depends on the ACTIVE SERVER — its name,
+                    // the blocking-validation caption, the stats and the Connect
+                    // button — is one child that observes `ServerStore`, so a
+                    // link import or a Live Activity switch re-renders THAT and
+                    // not the NavigationView host.
+                    ActiveServerControls(tunnel: tunnel)
+
+                    // Logs & Settings links
+                    MainNavigationLinks(tunnel: tunnel)
+                        .padding(.bottom, 8)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
             }
             .navigationTitle("VK Turn Proxy")
             .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-
-    /// The main screen, shared by both bars so the two branches cannot drift.
-    private var homeTab: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                // Status indicator — compact size so the rest of
-                // the controls stay visible on small screens.
-                // The orb breathes while the status is
-                // transitional and fires one haptic per real
-                // state change, not per render.
-                CSQTTStatusOrb(color: statusColor, pulsing: statusIsTransitional)
-                    .padding(.top, 8)
-                    .onChange(of: tunnel.status) { newStatus in
-                        if newStatus == .connected {
-                            CSQTTHaptic.success()
-                        } else if newStatus == .disconnected {
-                            CSQTTHaptic.tap(.light)
-                        }
-                    }
-
-                Text(statusText)
-                    .font(.headline)
-
-                // Everything that depends on the ACTIVE SERVER —
-                // its name, the blocking-validation caption, the
-                // stats and the Connect button — is one child that
-                // observes `ServerStore`, so a link import or a
-                // Live Activity switch re-renders THAT and not the
-                // screen's host.
-                ActiveServerControls(tunnel: tunnel)
+            .sheet(isPresented: $tunnel.captchaPending) {
+                if let urlStr = tunnel.captchaImageURL, let url = URL(string: urlStr) {
+                    CaptchaWebView(
+                        url: url,
+                        captchaSID: tunnel.captchaSID ?? "",
+                        onSolved: { token in
+                            NSLog("[Captcha] Token received (%d chars), sending to tunnel", token.count)
+                            tunnel.solveCaptcha(answer: token)
+                        },
+                        onDismiss: {
+                            // Don't send fake answer — just dismiss the sheet.
+                            // The captcha will re-appear on next poll if not actually solved.
+                            NSLog("[Captcha] Sheet dismissed without token")
+                            tunnel.onCaptchaSheetDismissed()
+                            tunnel.captchaPending = false
+                            tunnel.captchaImageURL = nil
+                        },
+                        onLimitDetected: { tunnel.onCaptchaLimitDetected() },
+                        onCaptchaReady: { tunnel.onCaptchaReady() },
+                        onLog: { tunnel.logFromCaptchaView($0) },
+                        tunnel: tunnel
+                    )
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 8)
+            // VKAuth login during cookie pre-bootstrap (connect flow). Driven by
+            // tunnel.vkLoginPending; on result, resume awaitVKLogin().
+            .sheet(isPresented: $tunnel.vkLoginPending) {
+                VKAuthWebView { result in
+                    tunnel.onVKLoginResult(result)
+                }
+            }
+            // The root consumer for tapped vkturnproxy:// links. A separate
+            // view so that its inbox observation cannot re-render this body.
+            // → ConnectionLinkImport.swift.
+            .background(ConnectionLinkImporter())
         }
     }
 
@@ -211,23 +134,16 @@ struct ContentView: View {
         }
     }
 
-    private var statusIsTransitional: Bool {
-        tunnel.preBootstrapInProgress
-            || tunnel.status == .connecting
-            || tunnel.status == .reasserting
-            || tunnel.status == .disconnecting
-    }
-
-    private var statusText: LocalizedStringKey {
-        if tunnel.preBootstrapInProgress { return "csqtt.status.preparing" }
+    private var statusText: String {
+        if tunnel.preBootstrapInProgress { return "Preparing..." }
         switch tunnel.status {
-        case .connected: return "csqtt.status.connected"
-        case .connecting: return "csqtt.status.connecting"
-        case .disconnecting: return "csqtt.status.disconnecting"
-        case .reasserting: return "csqtt.status.reasserting"
-        case .disconnected: return "csqtt.status.disconnected"
-        case .invalid: return "csqtt.status.invalid"
-        @unknown default: return "csqtt.status.unknown"
+        case .connected: return "Connected"
+        case .connecting: return "Connecting..."
+        case .disconnecting: return "Disconnecting..."
+        case .reasserting: return "Reconnecting..."
+        case .disconnected: return "Disconnected"
+        case .invalid: return "Invalid"
+        @unknown default: return "Unknown"
         }
     }
 }
@@ -352,14 +268,11 @@ private struct ActiveServerControls: View {
         ConnectButtonAction.forTap(status: tunnel.status, preBootstrapInProgress: tunnel.preBootstrapInProgress)
     }
 
-    private var buttonText: LocalizedStringKey { buttonAction.label }
+    private var buttonText: String { buttonAction.label }
 
     private var buttonColor: Color {
         if connectBlocked { return .gray }
-        // Accent, not system blue (build 507): the primary action was the only
-        // blue element on a screen whose palette is now steel blue — it read as
-        // someone else's button.
-        return buttonAction == .disconnect ? .red : CSQTTTheme.accent
+        return buttonAction == .disconnect ? .red : .blue
     }
 
     var body: some View {
@@ -369,10 +282,9 @@ private struct ActiveServerControls: View {
         // shared rule, driven by fixtures. → SessionServer.swift.
         let caption = tunnel.serverCaption
         return VStack(spacing: 16) {
-            // The picker is the primary “which server” control: a menu on the
-            // main screen, not a row buried in Settings. The old subtitle line
-            // repeated the server name under it and is gone with the menu.
-            ServerPickerMenu(tunnel: tunnel)
+            // Подпись та же, что была, но теперь открывает список серверов:
+            // ручные отдельной секцией и по секции на каждую подписку.
+            ServerPickerMenu(tunnel: tunnel, caption: caption.subtitle)
 
             // The selection differs from what is running — say so, or the screen
             // reads as if the import had not worked.
@@ -385,10 +297,10 @@ private struct ActiveServerControls: View {
             }
 
             if let error = tunnel.errorMessage {
-                // Inline banner instead of a bare red caption: it keeps the
-                // context visible and carries the same glass language as the
-                // rest of the screen.
-                CSQTTErrorBanner(text: error)
+                Text(error)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .multilineTextAlignment(.center)
                     .padding(.horizontal)
             }
 
@@ -423,10 +335,6 @@ private struct ActiveServerControls: View {
 
             // Connect / Disconnect button
             Button(action: {
-                // One tap = one haptic, before the work starts: the button is
-                // the only control on this screen whose result the user cannot
-                // see immediately (a connect takes seconds).
-                CSQTTHaptic.tap(.medium)
                 if buttonAction == .disconnect {
                     // Log user-initiated stop so we can later distinguish
                     // "user pressed Disconnect" from iOS-side stops with
@@ -454,19 +362,13 @@ private struct ActiveServerControls: View {
                 }
             }) {
                 Text(buttonText)
-                    // Full width again. `glassProminent` sizes itself to its
-                    // label, so without this the app's primary action shrank to
-                    // the width of the word and sat in the middle of the screen
-                    // (build 498). The frame belongs on BOTH the label (so the
-                    // glass fills it) and the button (so the tap area matches).
+                    .font(.headline)
+                    .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(buttonColor)
+                    .cornerRadius(12)
             }
-            .csqttPrimaryButton(tint: buttonColor)
-            .frame(maxWidth: .infinity)
-            // The app's own primary was 52 pt tall; the system glass button is
-            // shorter, so the frame restores the original height instead of the
-            // slimmer one build 501 shipped.
-            .frame(minHeight: 56)
             .padding(.horizontal)
             .padding(.top, 8)
             // Block Connect when a required field for the active mode is
@@ -704,33 +606,21 @@ struct SettingsView: View {
             // isolated from the row's navigation) sets the active server; the
             // name navigates into the editor.
             Section {
-                if store.servers.isEmpty {
-                    CSQTTEmptyStateView(
-                        systemImage: "server.rack",
-                        title: "csqtt.empty.servers.title",
-                        message: "csqtt.empty.servers.message"
-                    )
-                } else {
-                    ForEach(store.servers) { server in
-                        HStack {
-                            Button {
-                                CSQTTHaptic.selection()
-                                store.activate(server.id)
-                            } label: {
-                                Image(systemName: server.id == store.activeServerId
-                                      ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(server.id == store.activeServerId ? CSQTTTheme.accent : .secondary)
-                                    .imageScale(.large)
-                            }
-                            .buttonStyle(.borderless)
-                            NavigationLink {
-                                ServerEditView(serverId: server.id)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    CSQTTServerBadge(name: server.serverName, size: 28)
-                                    Text(server.serverName)
-                                }
-                            }
+                ForEach(store.servers) { server in
+                    HStack {
+                        Button {
+                            store.activate(server.id)
+                        } label: {
+                            Image(systemName: server.id == store.activeServerId
+                                  ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(server.id == store.activeServerId ? .accentColor : .secondary)
+                                .imageScale(.large)
+                        }
+                        .buttonStyle(.borderless)
+                        NavigationLink {
+                            ServerEditView(serverId: server.id)
+                        } label: {
+                            Text(server.serverName)
                         }
                     }
                 }
@@ -771,14 +661,6 @@ struct SettingsView: View {
                 Text("VK Account Auth")
             } footer: {
                 Text("Non-anonymous fallback for when VK disables anonymous call join. Log in to a VK account (a burner is recommended) in an embedded browser — 2FA works. Only the session cookies are stored, in the Keychain, never in a backup. When ON the app uses ONLY this path (no anonymous fallback). Turning it OFF keeps the saved cookies for later.")
-            }
-
-            Section {
-                NavigationLink(destination: SubscriptionsView()) {
-                    Label("Subscriptions", systemImage: "arrow.triangle.2.circlepath")
-                }
-            } footer: {
-                Text("One subscription uses one device for all of its servers.")
             }
 
             Section {
@@ -978,17 +860,14 @@ struct SettingsView: View {
         // Result alert — shared across export/import/reset success and
         // error paths since the message is what differs, not the
         // presentation. Dismiss is just OK.
-        // LocalizedStringKey, not String: the titles below are English literals
-        // assigned to `alertTitle`, and a plain String is shown verbatim —
-        // never looked up in the string catalog (build 500).
-        .alert(LocalizedStringKey(alertTitle), isPresented: Binding(
+        .alert(alertTitle, isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
             if let msg = alertMessage {
-                Text(LocalizedStringKey(msg))
+                Text(msg)
             }
         }
         // 🚫 The inbox is not consumed here — the alert above is the PASTE
@@ -1318,9 +1197,23 @@ struct StatBox: View {
     let sub: String?
 
     var body: some View {
-        // The tile is the cosmetic layer's drop-in: same initialiser, glass
-        // background, monospaced digits and a numeric transition.
-        CSQTTStatTile(title: title, value: value, sub: sub)
+        VStack(spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(.body, design: .monospaced))
+                .fontWeight(.medium)
+            if let sub = sub {
+                Text(sub)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(Color(.systemGray6))
+        .cornerRadius(8)
     }
 }
 
@@ -2077,9 +1970,6 @@ struct LogsView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
-            // The floating bar's clearance comes from the root safeAreaInset
-            // now (see ContentView). This row used to carry its own 84pt and
-            // would add a second, taller gap on top of it.
         }
         .navigationTitle("Logs")
         .onAppear { loadLogs() }
@@ -2114,16 +2004,7 @@ struct LogsView: View {
                   + "replaced with \u{FFFD} so it could be shown. The RAW bytes are in the Share "
                   + "export; the text around each \u{FFFD} is what names the writer.\n\n"
                 : ""
-            var combinedText = banner + snapshot.text
-            // The extension's own lines may live in a DIFFERENT App Group
-            // container on a re-signed build; its keychain mirror is appended
-            // whenever it has anything, so the Logs screen shows both sides.
-            if let data = SharedKeychain.read(account: "log.tunnel"),
-               let tunnelTail = String(data: data, encoding: .utf8),
-               !tunnelTail.isEmpty {
-                combinedText += "\n\n[keychain mirror — tunnel extension]\n" + tunnelTail
-            }
-            logText = truncated(combinedText)
+            logText = banner + truncated(snapshot.text)
             return
         }
         // Empty result. Distinguish "intentionally empty" (Clear was
@@ -2177,21 +2058,6 @@ struct LogsView: View {
         // lag. So: cache the result for `fallbackTTL` seconds, refresh
         // in a background task, and only one fetch may be in flight at
         // a time.
-        // Keychain mirror: the only channel that survives a re-signed build
-        // (no App Group, no providerMessage). Prefer it to the os_log
-        // fallback — it is the extension's own tail, not only ours. Two
-        // accounts, one per process.
-        let mirroredApp = SharedKeychain.read(account: "log.app")
-            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let mirroredTunnel = SharedKeychain.read(account: "log.tunnel")
-            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        if !mirroredApp.isEmpty || !mirroredTunnel.isEmpty {
-            usingOSLogFallback = false
-            logText = truncated("[keychain mirror — App Group unavailable]\n"
-                                + mirroredApp + mirroredTunnel)
-            return
-        }
-
         usingOSLogFallback = true
 
         // Show last-cached content immediately if we have any; otherwise
@@ -2231,7 +2097,7 @@ struct LogsView: View {
                 // really has. See AppEntitlements.swift for why this is the
                 // common case (GitHub #7, #8, #59).
                 reason = "App Group container unavailable to main app.\n"
-                       + AppEntitlements.appGroupDiagnosis(required: AppEntitlements.sharedGroup)
+                       + AppEntitlements.appGroupDiagnosis(required: "group.com.vkturnproxy.app")
             } else if !status.currentExists && !status.archivedExists {
                 reason = "Log file doesn't exist yet at \(status.containerPath)/vpn.log (fresh install or container reset)"
             } else if status.currentBytes == 0 && status.archivedBytes <= 0 {
@@ -2293,24 +2159,16 @@ struct LogsView: View {
     /// a temp file so the user can still attach a log to a bug report
     /// even when the App Group file is empty.
     private func exportShareableLogURL() -> URL? {
-        var data = Data()
         if let url = SharedLogger.shared.exportSnapshotURL(),
-           let fileData = try? Data(contentsOf: url) {
-            data.append(fileData)
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int, size > 0 {
+            return url
         }
-        // The extension's lines can live ONLY in its keychain mirror when the
-        // two processes were signed into different App Groups; an export
-        // without them reads as "the extension is silent" when it is not.
-        for account in ["log.tunnel", "log.app"] {
-            guard let tail = SharedKeychain.read(account: account), !tail.isEmpty else { continue }
-            data.append(Data("\n\n===== keychain mirror: \(account) =====\n".utf8))
-            data.append(tail)
-        }
-        if data.isEmpty { data = Data(logText.utf8) }
-        guard !data.isEmpty else { return nil }
+        // SharedLogger empty — write the on-screen fallback text to a
+        // temp file so Share has something to attach.
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vpn-export.log")
-        try? data.write(to: tmp, options: .atomic)
+            .appendingPathComponent("vpn-export-oslog.log")
+        try? logText.write(to: tmp, atomically: true, encoding: .utf8)
         return FileManager.default.fileExists(atPath: tmp.path) ? tmp : nil
     }
 }

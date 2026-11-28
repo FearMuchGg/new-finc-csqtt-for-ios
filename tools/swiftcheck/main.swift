@@ -1990,7 +1990,7 @@ do {
     // 🚨 And the WIRING: a diagnosis nothing calls is worth nothing. Build 339's
     // sabotage passed every test in its file because only the CALL SITE was gone.
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
-    check(tm.contains("errorMessage = Self.failureText(String(localized: \"Failed to load VPN config\"), error)"),
+    check(tm.contains("errorMessage = Self.failureText(\"Failed to load VPN config\", error)"),
           "🚨 the LOAD failure — the launch-time message a user screenshots — is classified "
           + "rather than published bare")
     check(tm.contains("errorMessage = Self.connectFailure(error)"),
@@ -2107,9 +2107,9 @@ do {
     check(tm.contains("VPNConfigFailure.classify(ns, entitlements: ent)"),
           "🚨 TunnelManager asks the classifier rather than re-deciding — three of these bugs "
           + "were a caller disagreeing with the rule it had already been given")
-    check(tm.contains("errorMessage = Self.failureText(String(localized: \"Failed to load VPN config\"), error)")
+    check(tm.contains("errorMessage = Self.failureText(\"Failed to load VPN config\", error)")
           && tm.contains("failureText(nil, error)")
-          && tm.contains("directModeError = Self.failureText(String(localized: \"Could not switch routing\"), error)"),
+          && tm.contains("directModeError = Self.failureText(\"Could not switch routing\", error)"),
           "🚨 all FOUR NE call sites route through it — load, connect, the Live Activity switch, "
           + "and setDirectMode, which the previous check could not see because it was scoped to "
           + "`errorMessage =`")
@@ -2558,7 +2558,7 @@ do {
               "the label is the action's")
         let cvb = codeWithoutComments("VKTurnProxy/VKTurnProxy/ContentView.swift")
         check(cvb.components(separatedBy: "ConnectButtonAction.forTap(status: tunnel.status, preBootstrapInProgress: tunnel.preBootstrapInProgress)").count - 1 == 1
-              && cvb.contains("private var buttonText: LocalizedStringKey { buttonAction.label }")
+              && cvb.contains("private var buttonText: String { buttonAction.label }")
               && cvb.contains("if buttonAction == .disconnect {")
               && !cvb.contains("if tunnel.status == .connected || tunnel.status == .connecting {"),
               "🚨 ContentView takes BOTH the label and the action from the one rule — no status test of its own in the button")
@@ -2704,7 +2704,7 @@ do {
                // releaseHold in the function" would be that one.
                let r = body.range(of: "LiveActivityController.shared.releaseHold()", range: e.upperBound..<body.endIndex),
                let ret = body.range(of: "return .refusedUnseeded(reason: why)"),
-               let start = body.range(of: "try await applyConfigurationAndStart(config: config, seededTURN: seed)") {
+               let start = body.range(of: "try await applyConfigurationAndStart(config: config, seededTURN: seed") {
                 refusal = d.lowerBound < e.lowerBound && e.lowerBound < r.lowerBound && r.lowerBound < ret.lowerBound
                     && ret.lowerBound < start.lowerBound
                     && body.contains("transport: config.useCsqtt ? .csqtt : .native")
@@ -3061,13 +3061,9 @@ do {
     // name: the same defect under any other spelling passes. `@State ` (with the
     // space) does not match `@StateObject`, so the host keeps its tunnel and may
     // hold no per-render copy of anything at all. *(Review-caught, 63f25071.)*
-    // The host is allowed exactly ONE @State: the tab selection, which is
-    // navigation and cannot carry a server snapshot. Anything else here would
-    // be the stale-copy hazard the check above names.
-    let stateDecls = host.components(separatedBy: "@State ").dropFirst()
-    check(stateDecls.allSatisfy { $0.hasPrefix("private var tab: CSQTTTab") },
-          "🚨 …and the host holds no @State beyond the tab selection, so the snapshot cannot "
-          + "come back under a different name")
+    check(!host.contains("@State "),
+          "🚨 …and the host holds NO @State whatsoever, so the snapshot cannot come back under a "
+          + "different name")
     check(host.contains("ActiveServerControls(tunnel: tunnel)"),
           "the server-dependent controls are reached as a child view")
 
@@ -3105,10 +3101,10 @@ do {
     // moment the selected server stopped being the right answer for a live tunnel
     // (§34). The scan now pins only WHERE the text comes from; WHAT it says is
     // covered by fixtures, which is strictly stronger than any scan.
-    check(childBody.contains("ServerPickerMenu(tunnel: tunnel)"),
-          "🚨 the server name is the picker's shared control, not a string this view builds — "
-          + "three surfaces answering the same question separately is how two of them kept naming "
-          + "the selected server while a different one was running")
+    check(childBody.contains("Text(caption.subtitle)"),
+          "🚨 the subtitle is the shared caption, not a string this view builds — three surfaces "
+          + "answering the same question separately is how two of them kept naming the selected "
+          + "server while a different one was running")
     check(childBody.contains("caption.pendingSelection"),
           "…and the view renders the pending-selection note, or a selection that will not take "
           + "effect until the next connect is invisible")
@@ -4197,9 +4193,8 @@ do {
             check(false, "could not find \(start) in the provider")
         }
     }
-    check(provider.components(separatedBy: "timer.resume()").count - 1 == 3,
-          "exactly three timer.resume() calls in the provider (stats mirror, auth and csqtt watchdogs) — "
-          + "the order pins above are not satisfied by a duplicate")
+    check(provider.components(separatedBy: "timer.resume()").count - 1 == 2,
+          "exactly two timer.resume() calls in the provider (one per watchdog) — the order pins above are not satisfied by a duplicate")
 
     // (b) The SSID-fetch callback hops back onto pathMonitorQueue BEFORE it
     //     stores the SSID and runs the event; the path state is written on
@@ -4952,6 +4947,116 @@ do {
     let resolve = tm.range(of: "let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides)")
     check(written != nil && resolve != nil && written!.lowerBound < resolve!.lowerBound, "🚨 the connect logs the override as written before anything acts on the list")
     check(tm.contains("as written in the settings: \\(config.turnServerOverrideText"), "🚨 the line says the field's text, not the parsed list")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// THE INNER TRAFFIC LINE'S SWITCH (Settings › Advanced › Logging): one key from
+// the toggle to Go on both paths — the config of the next start and the message
+// to a running tunnel — and through a backup. The counter itself is Go's
+// (pkg/proxy/innertraffic.go) and is tested there; what can go wrong HERE is a
+// key spelled two ways, a path that forgets it, or the toggle declared where it
+// would pop the pushed screen.
+print("")
+print("inner traffic line: the switch from the Advanced screen to Go")
+do {
+    let advanced = codeWithoutComments("VKTurnProxy/VKTurnProxy/AdvancedView.swift")
+    check(advanced.contains("@AppStorage(\"innerTrafficLog\") private var innerTrafficLog = false"),
+          "the switch is stored under innerTrafficLog and is OFF by default")
+    check(inOrder(advanced, ["Toggle(\"Detailed log every second\", isOn: $memstatsFastTicks)",
+                             "Toggle(\"Inner traffic summary every minute\", isOn: $innerTrafficLog)",
+                             ".onChange(of: innerTrafficLog)", "TunnelManager.shared.applyInnerTrafficLog()",
+                             "Text(\"Logging\")"]),
+          "the toggle sits in the Logging section right under «Detailed log every second» and is pushed to a running tunnel")
+    check(!source("VKTurnProxy/VKTurnProxy/ContentView.swift").contains("innerTrafficLog"),
+          "🚨 the key is not declared in ContentView — an @AppStorage there re-renders the NavigationView's host and pops the pushed screen")
+
+    let manager = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
+    check(manager.contains("innerTrafficLog: d.bool(forKey: \"innerTrafficLog\")")
+          && manager.contains("\"inner_traffic_log\": config.innerTrafficLog")
+          && manager.contains("var innerTrafficLog: Bool = false"),
+          "the tunnel's config reads the stored switch and hands it to Go as inner_traffic_log")
+    if let f = manager.range(of: "func applyInnerTrafficLog()"), let e = manager.range(of: "\n    }\n", range: f.upperBound..<manager.endIndex) {
+        let body = String(manager[f.upperBound..<e.lowerBound])
+        check(body.contains("UserDefaults.standard.bool(forKey: \"innerTrafficLog\")") && body.contains("\"set_inner_traffic:\\(on ? 1 : 0)\"") && body.contains("sendProviderMessage"),
+              "the live path sends the stored value to the extension as set_inner_traffic:")
+    } else {
+        check(false, "TunnelManager has no applyInnerTrafficLog()")
+    }
+    let tunnel = codeWithoutComments("VKTurnProxy/PacketTunnel/PacketTunnelProvider.swift")
+    if let f = tunnel.range(of: "msg.hasPrefix(\"set_inner_traffic:\")"), let e = tunnel.range(of: "} else if", range: f.upperBound..<tunnel.endIndex) {
+        check(String(tunnel[f.upperBound..<e.lowerBound]).contains("wgSetInnerTrafficLog(on ? 1 : 0)"),
+              "the extension passes the message on to Go")
+    } else {
+        check(false, "the extension does not handle set_inner_traffic:")
+    }
+    // One key, both languages, both start paths.
+    for go in ["WireGuardBridge/bridge.go", "WireGuardBridge/csqtt_bridge.go"] {
+        check(source(go).contains("`json:\"inner_traffic_log"), "\(go) reads the key the app writes — inner_traffic_log")
+    }
+    check(source("WireGuardBridge/bridge.go").contains("//export wgSetInnerTrafficLog\nfunc wgSetInnerTrafficLog(")
+          && source("WireGuardBridge/include/wireguard_turn.h").contains("void wgSetInnerTrafficLog(int32_t enabled);"),
+          "Go exports the call the extension makes, and the bridge's header declares it to Swift")
+    // A backup carries it both ways; Optional, so an older backup changes nothing.
+    let backup = codeWithoutComments("VKTurnProxy/VKTurnProxy/BackupManager.swift")
+    check(source("VKTurnProxy/VKTurnProxy/AppConfig.swift").contains("var innerTrafficLog: Bool? = nil")
+          && backup.contains("d.object(forKey: \"innerTrafficLog\") as? Bool")
+          && backup.contains("innerTrafficLog: innerTraffic,")
+          && backup.contains("if let v = s.innerTrafficLog { d.set(v, forKey: \"innerTrafficLog\") }"),
+          "a backup exports the switch and a restore sets it only when the backup has it")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// The seed carries every relay VK named (2026-11-18): a cold cache had ONE
+// relay — the probe's answer and seeded_turn named the first alone — and a
+// relay that answers TURN and does not forward left the bootstrap nowhere to go.
+print("\nseed: every relay VK named travels with it")
+do {
+    let a = "203.0.113.11:19302", b = "203.0.113.12:19302"
+    check(SeededTURNConfig.probeAddresses([a, b]) == [a, b], "a probe's list is taken in VK's order")
+    check(SeededTURNConfig.probeAddresses([a, "", b, a, 7, NSNull()] as [Any]) == [a, b],
+          "an empty entry, a repeat and a value that is no string are dropped")
+    check(SeededTURNConfig.probeAddresses(nil).isEmpty && SeededTURNConfig.probeAddresses("x").isEmpty
+          && SeededTURNConfig.probeAddresses([String]()).isEmpty,
+          "a missing key, a value that is no list and an empty list are no list")
+
+    let plain = SeededTURNConfig.object(address: a, username: "u", password: "p", addresses: [])
+    check(plain.count == 3 && plain["address"] as? String == a && plain["username"] as? String == "u"
+          && plain["password"] as? String == "p" && plain["addresses"] == nil,
+          "without a list the seed object is the three fields it always was (a cached seed)")
+    let full = SeededTURNConfig.object(address: a, username: "u", password: "p", addresses: [b, a, "", b])
+    check(full["addresses"] as? [String] == [a, b] && full["address"] as? String == a,
+          "with a list the seed's own relay stands first, each relay once, no empty entry")
+    if let data = try? JSONSerialization.data(withJSONObject: ["seeded_turn": full]),
+       let text = String(data: data, encoding: .utf8) {
+        let red = ProxyConfigRedaction.redacted(text)
+        check(red.contains("203.0.113.12") && !red.contains("\"p\""),
+              "the config's log redaction keeps the relay list and still masks the password")
+    } else {
+        check(false, "the seed object does not serialise")
+    }
+
+    let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
+    check(tm.contains("addresses: SeededTURNConfig.probeAddresses(dict[\"turn_addresses\"])"),
+          "the probe's answer is read for its relay list")
+    check(tm.components(separatedBy: "seedAddresses = addrs").count - 1 == 2,
+          "both pre-bootstrap paths (cookie and anonymous) keep the list a fresh probe named")
+    check(tm.contains("return .seed(address: addr, username: user, password: pass, addresses: addrs)")
+          && tm.contains("seedAddresses = addresses")
+          && tm.contains("applyConfigurationAndStart(config: config, seededTURN: seed, seedAddresses: seedAddresses)"),
+          "the start without UI (the card, a repair) carries a fresh probe's list too")
+    check(tm.contains("seededTURN: seeded,\n                                                 seedAddresses: seedAddresses)")
+          && tm.contains("buildProxyConfig(config: config, vkHostIPs: vkHostIPs, seededTURN: seededTURN, seedAddresses: seedAddresses)"),
+          "the list reaches the proxy config through applyConfigurationAndStart")
+    check(tm.contains("dict[\"seeded_turn\"] = SeededTURNConfig.object(address: s.address, username: s.username,")
+          && tm.contains("password: s.password, addresses: seedAddresses)")
+          && !tm.contains("\"address\": s.address"),
+          "seeded_turn is built by SeededTURNConfig.object — never as a bare three-field literal")
+    for go in ["WireGuardBridge/bridge.go", "WireGuardBridge/csqtt_bridge.go"] {
+        check(source(go).contains("Addresses []string `json:\"addresses,omitempty\"`") && source(go).contains("proxy.SeedCreds("),
+              "\(go) reads seeded_turn.addresses and builds the seed from it")
+    }
+    check(source("WireGuardBridge/bridge.go").contains("resp[\"turn_addresses\"] = creds.Addresses"),
+          "Go's probe names every relay in turn_addresses — the key the app reads")
 }
 
 print("")

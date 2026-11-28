@@ -7,15 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		D32A0000000000000000B001 /* Subscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32A0000000000000000A001 /* Subscription.swift */; };
-		D32A0000000000000000B002 /* SubscriptionParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32A0000000000000000A002 /* SubscriptionParser.swift */; };
-		D32A0000000000000000B003 /* SubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32A0000000000000000A003 /* SubscriptionStore.swift */; };
-		D32A0000000000000000B004 /* ServerPickerMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32A0000000000000000A004 /* ServerPickerMenu.swift */; };
-		D32A0000000000000000B005 /* SubscriptionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32A0000000000000000A005 /* SubscriptionsView.swift */; };
-		D31A0000000000000000B001 /* CSQTTTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31A0000000000000000A002 /* CSQTTTheme.swift */; };
-		D31A0000000000000000B002 /* CSQTTComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31A0000000000000000A003 /* CSQTTComponents.swift */; };
-		D31A0000000000000000B003 /* CSQTTOnboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31A0000000000000000A004 /* CSQTTOnboarding.swift */; };
-		D31A0000000000000000B004 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = D31A0000000000000000A005 /* Localizable.xcstrings */; };
 		0470680ADE2F45AF53C9277D /* WireGuardTURN.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 99E2AC40D13D6F8DD598752A /* WireGuardTURN.xcframework */; };
 		118478458E595AEBEEA20266 /* TunnelManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E74B178DC212A229BC8565F4 /* TunnelManager.swift */; };
 		121CB1E4F13DAA593FF6B4D9 /* AppEntitlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0725E9EC1D6D9B4E406EB36B /* AppEntitlements.swift */; };
@@ -26,6 +17,7 @@
 		2263C90DC75E56A0D637B2B4 /* CredCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B72BF34DDA41B9171843CDA5 /* CredCache.swift */; };
 		23FB3FA154A0B74AE5DFB39C /* ConfigValidation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ACB6146869BD6DC55039EC2 /* ConfigValidation.swift */; };
 		26B8F561161C551CA5FB8A9B /* InternetRTTReading.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A5D9D1DEEA757D3BF48825B /* InternetRTTReading.swift */; };
+		2BB78E0826B11115560CC814 /* SeededTURNConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4033FAEBC9AFCBC6ACFB07C1 /* SeededTURNConfig.swift */; };
 		302CCA96A99CD22B03E23267 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 41F2E4485000AF848A0CFE03 /* AppIntents.framework */; };
 		345D04790140FC9B1A31AC79 /* SpeedTestView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45D5497E7CB6997DF2AEBA06 /* SpeedTestView.swift */; };
 		34A869BAE79B9DB63568AC30 /* ServerEditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16894D17BB018EECDC8F01FF /* ServerEditView.swift */; };
@@ -76,6 +68,11 @@
 		C272EDFB69425D4F95736DE9 /* LiveActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B1A512B35CE1D505CB1A3CD /* LiveActivityController.swift */; };
 		C283D9BDC8B44E083F84A76B /* ConnectionReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54AD060976AEB359770E134A /* ConnectionReport.swift */; };
 		C414EAD88CD3819206A6E93F /* ServerProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 833BDC3A0FA5D02DCB09DB59 /* ServerProfile.swift */; };
+		ED5157870AF87F5DBC6E5111 /* Subscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED5157870AF87F5DBC6E5111 /* Subscription.swift */; };
+		8BBAA4DBD942359E2F644AC2 /* SubscriptionParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BBAA4DBD942359E2F644AC2 /* SubscriptionParser.swift */; };
+		BC00B8680CE3340FA5CABADA /* SubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC00B8680CE3340FA5CABADA /* SubscriptionStore.swift */; };
+		B228B0AF947BD9ED01E8DDCE /* SubscriptionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B228B0AF947BD9ED01E8DDCE /* SubscriptionsView.swift */; };
+		782D368DF89608918A73BA0C /* ServerPickerMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 782D368DF89608918A73BA0C /* ServerPickerMenu.swift */; };
 		C9769AD0AB647DBA7F10F174 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C3A5B4FA5218B9A32CDB5F78 /* SwiftUI.framework */; };
 		CA36FC232FE8100B98B119BA /* TurnOverrideEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93F0D4EA1E67023513E43348 /* TurnOverrideEntry.swift */; };
 		CBF9B6203060C546C778DABA /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD358E048E7135E1596359E1 /* AppConfig.swift */; };
@@ -130,15 +127,6 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		D32A0000000000000000A001 /* Subscription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Subscription.swift; sourceTree = "<group>"; };
-		D32A0000000000000000A002 /* SubscriptionParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionParser.swift; sourceTree = "<group>"; };
-		D32A0000000000000000A003 /* SubscriptionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionStore.swift; sourceTree = "<group>"; };
-		D32A0000000000000000A004 /* ServerPickerMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerPickerMenu.swift; sourceTree = "<group>"; };
-		D32A0000000000000000A005 /* SubscriptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionsView.swift; sourceTree = "<group>"; };
-		D31A0000000000000000A002 /* CSQTTTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSQTTTheme.swift; sourceTree = "<group>"; };
-		D31A0000000000000000A003 /* CSQTTComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSQTTComponents.swift; sourceTree = "<group>"; };
-		D31A0000000000000000A004 /* CSQTTOnboarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSQTTOnboarding.swift; sourceTree = "<group>"; };
-		D31A0000000000000000A005 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		00AF3235469FAE0005F97B29 /* BridgeHeader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BridgeHeader.h; sourceTree = "<group>"; };
 		0637E9F13ED224A520932604 /* TunnelBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelBackend.swift; sourceTree = "<group>"; };
 		0725E9EC1D6D9B4E406EB36B /* AppEntitlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEntitlements.swift; sourceTree = "<group>"; };
@@ -159,6 +147,7 @@
 		36E73E0DF37AA0D09E935FC6 /* SpeedTestRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedTestRunner.swift; sourceTree = "<group>"; };
 		3979E0E80EBC90588B51D4A5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		3E54813375C73B53E9094558 /* UplinkSynth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UplinkSynth.swift; sourceTree = "<group>"; };
+		4033FAEBC9AFCBC6ACFB07C1 /* SeededTURNConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeededTURNConfig.swift; sourceTree = "<group>"; };
 		41B2D2BACDE5E78E1E2E72C2 /* RoutingShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutingShortcuts.swift; sourceTree = "<group>"; };
 		41F2E4485000AF848A0CFE03 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
 		422D7F513A45A12E8A142AA1 /* UplinkPace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UplinkPace.swift; sourceTree = "<group>"; };
@@ -180,6 +169,11 @@
 		7342F754F29FF238732D4C8A /* VKTurnProxy.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = VKTurnProxy.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7C7ECFED5F30EC971C412EFC /* SpeedTestServerPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedTestServerPicker.swift; sourceTree = "<group>"; };
 		833BDC3A0FA5D02DCB09DB59 /* ServerProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerProfile.swift; sourceTree = "<group>"; };
+		ED5157870AF87F5DBC6E5111 /* Subscription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Subscription.swift; sourceTree = "<group>"; };
+		8BBAA4DBD942359E2F644AC2 /* SubscriptionParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionParser.swift; sourceTree = "<group>"; };
+		BC00B8680CE3340FA5CABADA /* SubscriptionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionStore.swift; sourceTree = "<group>"; };
+		B228B0AF947BD9ED01E8DDCE /* SubscriptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionsView.swift; sourceTree = "<group>"; };
+		782D368DF89608918A73BA0C /* ServerPickerMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerPickerMenu.swift; sourceTree = "<group>"; };
 		8B1A512B35CE1D505CB1A3CD /* LiveActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityController.swift; sourceTree = "<group>"; };
 		93F0D4EA1E67023513E43348 /* TurnOverrideEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnOverrideEntry.swift; sourceTree = "<group>"; };
 		975F526A4188951C5B37166D /* ConnectionLinkImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionLinkImport.swift; sourceTree = "<group>"; };
@@ -287,12 +281,6 @@
 		9C68AA12FFBB168491B35540 /* VKTurnProxy */ = {
 			isa = PBXGroup;
 			children = (
-				D32A0000000000000000A001 /* Subscription.swift */,
-				D32A0000000000000000A002 /* SubscriptionParser.swift */,
-				D32A0000000000000000A003 /* SubscriptionStore.swift */,
-				D32A0000000000000000A004 /* ServerPickerMenu.swift */,
-				D32A0000000000000000A005 /* SubscriptionsView.swift */,
-				D31A0000000000000000A001 /* Design */,
 				AC23EC10E8345DCDF502ACA0 /* AdvancedView.swift */,
 				AD358E048E7135E1596359E1 /* AppConfig.swift */,
 				0725E9EC1D6D9B4E406EB36B /* AppEntitlements.swift */,
@@ -319,8 +307,14 @@
 				B579DDFDDB7800E681CAC9C4 /* OSLogReader.swift */,
 				618AF5E8F98BA1F32614B29C /* PublishChain.swift */,
 				41B2D2BACDE5E78E1E2E72C2 /* RoutingShortcuts.swift */,
+				4033FAEBC9AFCBC6ACFB07C1 /* SeededTURNConfig.swift */,
 				16894D17BB018EECDC8F01FF /* ServerEditView.swift */,
 				833BDC3A0FA5D02DCB09DB59 /* ServerProfile.swift */,
+				ED5157870AF87F5DBC6E5111 /* Subscription.swift */,
+				8BBAA4DBD942359E2F644AC2 /* SubscriptionParser.swift */,
+				BC00B8680CE3340FA5CABADA /* SubscriptionStore.swift */,
+				B228B0AF947BD9ED01E8DDCE /* SubscriptionsView.swift */,
+				782D368DF89608918A73BA0C /* ServerPickerMenu.swift */,
 				FC7905B75584E8ECB5B29CDF /* ServerStore.swift */,
 				A54CED450E2D5EC00BF655D8 /* SessionServer.swift */,
 				A648919F90B0D8CBE826BC6E /* SharedLogger.swift */,
@@ -379,17 +373,6 @@
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
-		D31A0000000000000000A001 /* Design */ = {
-			isa = PBXGroup;
-			children = (
-				D31A0000000000000000A003 /* CSQTTComponents.swift */,
-				D31A0000000000000000A004 /* CSQTTOnboarding.swift */,
-				D31A0000000000000000A002 /* CSQTTTheme.swift */,
-				D31A0000000000000000A005 /* Localizable.xcstrings */,
-			);
-			path = Design;
-			sourceTree = "<group>";
-		};
 
 /* Begin PBXNativeTarget section */
 		41C7426A4820CE681FCBDC8E /* VKTurnProxy */ = {
@@ -479,7 +462,6 @@
 			knownRegions = (
 				Base,
 				en,
-				ru,
 			);
 			mainGroup = 5FBB81F3908F682FDE2F7189;
 			minimizedProjectReferenceProxies = 1;
@@ -500,7 +482,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				D31A0000000000000000B004 /* Localizable.xcstrings in Resources */,
 				5474956678AC676C6E7AE2E6 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -539,14 +520,6 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				D32A0000000000000000B001 /* Subscription.swift in Sources */,
-				D32A0000000000000000B002 /* SubscriptionParser.swift in Sources */,
-				D32A0000000000000000B003 /* SubscriptionStore.swift in Sources */,
-				D32A0000000000000000B004 /* ServerPickerMenu.swift in Sources */,
-				D32A0000000000000000B005 /* SubscriptionsView.swift in Sources */,
-				D31A0000000000000000B001 /* CSQTTTheme.swift in Sources */,
-				D31A0000000000000000B002 /* CSQTTComponents.swift in Sources */,
-				D31A0000000000000000B003 /* CSQTTOnboarding.swift in Sources */,
 				9AF94263F91A1841F2B88B04 /* AdvancedView.swift in Sources */,
 				CBF9B6203060C546C778DABA /* AppConfig.swift in Sources */,
 				121CB1E4F13DAA593FF6B4D9 /* AppEntitlements.swift in Sources */,
@@ -570,8 +543,14 @@
 				9FC59D2A14AA5E66C86F6C95 /* OSLogReader.swift in Sources */,
 				18138407E577A744F9D647C2 /* PublishChain.swift in Sources */,
 				7CA072A4E64691BE582D450C /* RoutingShortcuts.swift in Sources */,
+				2BB78E0826B11115560CC814 /* SeededTURNConfig.swift in Sources */,
 				34A869BAE79B9DB63568AC30 /* ServerEditView.swift in Sources */,
 				C414EAD88CD3819206A6E93F /* ServerProfile.swift in Sources */,
+				ED5157870AF87F5DBC6E5111 /* Subscription.swift in Sources */,
+				8BBAA4DBD942359E2F644AC2 /* SubscriptionParser.swift in Sources */,
+				BC00B8680CE3340FA5CABADA /* SubscriptionStore.swift in Sources */,
+				B228B0AF947BD9ED01E8DDCE /* SubscriptionsView.swift in Sources */,
+				782D368DF89608918A73BA0C /* ServerPickerMenu.swift in Sources */,
 				6C715D35A7DE938BCED16E7A /* ServerStore.swift in Sources */,
 				A5F981BC28E1E88C8DE0F804 /* SessionServer.swift in Sources */,
 				F5781EB3D4D7E0467DC2A5F5 /* SharedLogger.swift in Sources */,
@@ -624,7 +603,7 @@
 		1551285F9714F8A1EA2F3F46 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				INFOPLIST_FILE = VKTurnProxyWidget/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.2;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -644,7 +623,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/../WireGuardBridge/build",
@@ -674,7 +653,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = VKTurnProxy/VKTurnProxy.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/../WireGuardBridge/build",
@@ -700,7 +679,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/../WireGuardBridge/build",
@@ -795,7 +774,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = VKTurnProxy/VKTurnProxy.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/../WireGuardBridge/build",
@@ -820,7 +799,7 @@
 		C9EC52049256F969AB0E71C8 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CURRENT_PROJECT_VERSION = 508;
+				CURRENT_PROJECT_VERSION = 502;
 				INFOPLIST_FILE = VKTurnProxyWidget/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.2;
 				LD_RUNPATH_SEARCH_PATHS = (

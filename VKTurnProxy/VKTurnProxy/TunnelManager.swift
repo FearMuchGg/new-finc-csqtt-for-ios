@@ -321,75 +321,6 @@ class TunnelManager: ObservableObject {
         if !live.statsChannelDown { live.statsChannelDown = true }
     }
 
-    // MARK: - App Group stats mirror
-
-    private static let statsMirrorKey = "csqtt.stats.snapshot"
-    private static let statsMirrorAtKey = "csqtt.stats.snapshot.at"
-
-    /// Adopt the extension's shared-container snapshot when IPC cannot answer.
-    ///
-    /// A re-signed IPA is refused `sendProviderMessage` by the OS, so the
-    /// counters stay at zero although the tunnel is up. The extension writes
-    /// the same JSON into the App Group every two seconds; this is the reader.
-    /// Freshness is enforced (8 s) so a snapshot from a previous session can
-    /// never be presented as the current one.
-    @discardableResult
-    private func adoptSharedStatsIfFresh(maxAge: TimeInterval = 8) -> Bool {
-        var json: String?
-        // 1. The extension's file mirror — atomic, visible immediately, and
-        //    the channel the reference implementation settled on. UserDefaults
-        //    is deliberately NOT consulted: cfprefsd flushing made a fresh
-        //    snapshot invisible across the process boundary.
-        json = StatsMirror.read(from: AppGroup.containerURL, maxAge: maxAge)
-        if json == nil {
-            for url in AppGroup.allContainerURLs {
-                if let value = StatsMirror.read(from: url, maxAge: maxAge) {
-                    json = value
-                    break
-                }
-            }
-        }
-        // 2. The keychain channel, for a build whose signature grants no App
-        //    Group at all.
-        if json == nil,
-           let data = SharedKeychain.read(account: "stats"),
-           let text = String(data: data, encoding: .utf8),
-           let newline = text.firstIndex(of: "\n"),
-           let writtenAt = Double(text[..<newline]),
-           Date().timeIntervalSince1970 - writtenAt <= maxAge {
-            json = String(text[text.index(after: newline)...])
-        }
-        guard let json,
-              let data = json.data(using: .utf8),
-              let newStats = try? JSONDecoder().decode(TunnelStats.self, from: data)
-        else { return false }
-
-        let now = Date()
-        let dt = now.timeIntervalSince(prevTime)
-        if dt > 0 && prevTx > 0 {
-            live.txRate = Double(newStats.txBytes - prevTx) / dt
-            live.rxRate = Double(newStats.rxBytes - prevRx) / dt
-        }
-        prevTx = newStats.txBytes
-        prevRx = newStats.rxBytes
-        prevTime = now
-        live.stats = newStats
-        live.statsReceivedOnce = true
-        missedStatsPolls = 0
-        statsChannelLoggedReason = nil
-        if live.statsChannelDown {
-            live.statsChannelDown = false
-            debugLog("stats channel recovered via App Group mirror")
-        }
-        // A live mirror is a live tunnel: extend the Live Activity's freshness
-        // on the same cadence as an IPC reply. Without this the counters kept
-        // updating while the card aged past staleDate and turned grey after
-        // 15 minutes — the exact "stale island" the user saw on a build whose
-        // IPC channel is refused. The controller throttles re-publishes.
-        syncLiveActivity()
-        return true
-    }
-
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
@@ -656,6 +587,10 @@ class TunnelManager: ObservableObject {
             }
 
             var seededTURN: (address: String, username: String, password: String)? = nil
+            // Every relay VK named with a FRESH seed (the probe's answer) — handed to
+            // the extension's pool beside the seed, so that a cold cache has a second
+            // relay to move to. Empty for a cached seed: its twin on disk carries them.
+            var seedAddresses: [String] = []
 
             if config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────
@@ -663,7 +598,7 @@ class TunnelManager: ObservableObject {
                 // login WebView if missing/expired), push it into the main-app
                 // Go runtime, then do ONE cookie-probe to validate it + seed the
                 // first TURN cred. NO anonymous fallback (matches the Go side).
-                UserDefaults(suiteName: AppEntitlements.sharedGroup)?.removeObject(forKey: "vkauth_error")
+                UserDefaults(suiteName: "group.com.vkturnproxy.app")?.removeObject(forKey: "vkauth_error")
 
                 if !VKCookieStore.isValid() {
                     SharedLogger.shared.log("[AppDebug] VKAuth: no valid cookie — presenting login WebView")
@@ -693,11 +628,12 @@ class TunnelManager: ObservableObject {
                 let cookieProbe = await probeVKCreds(linkID: linkID, vkHostIPsJSON: hostIPsJSONStr)
                 if attemptCancelled() { return } // a late probe answer after a Disconnect: no error, no captcha
                 switch cookieProbe {
-                case .ok(let addr, let user, let pass):
+                case .ok(let addr, let user, let pass, let addrs):
                     // VK's own address: the TURN override (a list since 2026-10-19)
                     // is applied by the extension's pool when the credential is
                     // handed out — to this seed, to cached ones, to every mint.
                     seededTURN = (addr, user, pass)
+                    seedAddresses = addrs
                     SharedLogger.shared.log("[AppDebug] VKAuth: TURN creds via cookie path (addr=\(addr))")
                 case .cookieRejected:
                     SharedLogger.shared.log("[AppDebug] VKAuth: cookie rejected by VK — aborting")
@@ -754,12 +690,13 @@ class TunnelManager: ObservableObject {
                 )
                 if attemptCancelled() { return } // a late probe answer after a Disconnect: no captcha, no error, no retry
                 switch result {
-                case .ok(let addr, let user, let pass):
+                case .ok(let addr, let user, let pass, let addrs):
                     // VK's own address. The TURN override (a list since 2026-10-19)
                     // is the extension's pool's business: applied when the credential
                     // is handed out, to this seed, to cached ones and to every mint
                     // alike (issue #102: the app-side rewrite never reached a cache).
                     seededTURN = (addr, user, pass)
+                    seedAddresses = addrs
                     SharedLogger.shared.log("[AppDebug] pre-bootstrap: TURN creds acquired (addr=\(addr))")
                     break probeLoop
                 case .captcha(let url, let sid, let ts, let captchaAttempt, let token1, let clientID, let isRateLimit):
@@ -831,7 +768,8 @@ class TunnelManager: ObservableObject {
             if attemptCancelled() { return }
             try await applyConfigurationAndStart(config: config,
                                                  vkHostIPs: vkHostIPs,
-                                                 seededTURN: seeded)
+                                                 seededTURN: seeded,
+                                                 seedAddresses: seedAddresses)
         } catch is CancellationError {
             // Disconnect cancelled the attempt before the tunnel started (the
             // settle sleep or checkCancellation threw): the notice, no error.
@@ -915,7 +853,7 @@ class TunnelManager: ObservableObject {
     /// captcha is terminal there; native: yes, as before). Usually the free
     /// path answers in ~3s (vpn.11: 16:44:34.9 → 16:44:37.4).
     enum UIlessProbe {
-        case seed(address: String, username: String, password: String)
+        case seed(address: String, username: String, password: String, addresses: [String])
         case captcha
         case failed
     }
@@ -940,10 +878,10 @@ class TunnelManager: ObservableObject {
         }
 
         switch await probeVKCreds(linkID: linkID, vkHostIPsJSON: "") {
-        case .ok(let addr, let user, let pass):
+        case .ok(let addr, let user, let pass, let addrs):
             // VK's own address; the TURN override is applied by the pool at hand-out.
             SharedLogger.shared.log("[AppDebug] live-activity: fresh TURN cred acquired (addr=\(addr))")
-            return .seed(address: addr, username: user, password: pass)
+            return .seed(address: addr, username: user, password: pass, addresses: addrs)
         case .captcha:
             SharedLogger.shared.log("[AppDebug] live-activity: captcha required — cannot solve from a background intent")
             return .captcha
@@ -1050,11 +988,13 @@ class TunnelManager: ObservableObject {
         // purpose: the app's own sockets are captured by the tunnel, and a
         // probe through it would show VK the server's address, not ours.
         var seed = CredCache.loadValidCred(useCookieAuth: config.useCookieAuth)
+        var seedAddresses: [String] = []  // a fresh probe's relay list; a cached seed has its twin on disk
         var probe: UnseededStartPolicy.Probe = seed == nil ? .failed : .seeded
         if seed == nil {
             switch await probeFreshCredWithoutUI(config: config) {
-            case .seed(let address, let username, let password):
+            case .seed(let address, let username, let password, let addresses):
                 seed = (address, username, password)
+                seedAddresses = addresses
                 probe = .seeded
             case .captcha:
                 probe = .captcha
@@ -1080,7 +1020,7 @@ class TunnelManager: ObservableObject {
             return .refusedUnseeded(reason: why)
         }
         do {
-            try await applyConfigurationAndStart(config: config, seededTURN: seed)
+            try await applyConfigurationAndStart(config: config, seededTURN: seed, seedAddresses: seedAddresses)
             // Stay alive long enough to SEE it come up, so the card can be told.
             await awaitConnected()
             return .started
@@ -1116,7 +1056,8 @@ class TunnelManager: ObservableObject {
     func applyConfigurationAndStart(
         config: TunnelConfig,
         vkHostIPs: [String: [String]] = [:],
-        seededTURN: (address: String, username: String, password: String)? = nil
+        seededTURN: (address: String, username: String, password: String)? = nil,
+        seedAddresses: [String] = []
     ) async throws {
         let manager = try await getOrCreateManager()
         let wgConfig = try buildUAPIConfig(config: config)
@@ -1126,7 +1067,7 @@ class TunnelManager: ObservableObject {
             if config.effectiveNumConnections != config.numConnections {
                 SharedLogger.shared.log("[AppDebug] cookie mode: Connections \(config.numConnections) → \(config.effectiveNumConnections) (\(config.cookieLinks.count) call link(s) × 20)")
             }
-            let proxyConfig = buildProxyConfig(config: config, vkHostIPs: vkHostIPs, seededTURN: seededTURN)
+            let proxyConfig = buildProxyConfig(config: config, vkHostIPs: vkHostIPs, seededTURN: seededTURN, seedAddresses: seedAddresses)
 
             // Pick serverAddress. iOS always excludes serverAddress from the
             // tunnel per Apple's documented rule. We set it to the TURN IP we
@@ -1150,7 +1091,7 @@ class TunnelManager: ObservableObject {
             //      pre-bootstrap somehow didn't run (defensive; normally we
             //      always have seeded.address here).
             //   3. The VPS peerAddress as last-resort fallback.
-            let shared = UserDefaults(suiteName: AppEntitlements.sharedGroup)
+            let shared = UserDefaults(suiteName: "group.com.vkturnproxy.app")
             let savedTurnIP = shared?.string(forKey: "lastTurnServerIP") ?? ""
             // Parse host from seeded.address ("host:port" format).
             let seededHost: String = {
@@ -1193,11 +1134,6 @@ class TunnelManager: ObservableObject {
                 // Whether the number above was chosen by the user — see
                 // TunnelConfig.mtuExplicit for what it decides.
                 "mtu_explicit": config.mtuExplicit,
-                // The App Group THIS process lives in. The extension may be
-                // signed into a different set on a re-signed build; writing
-                // the stats/log/direct mirrors into the app's group is the
-                // only way the app can see them without IPC.
-                "app_group": AppGroup.current ?? "",
                 // WRAP-A: tells the extension to fetch the GETCONF-minted WG
                 // config (wgWaitWrapAProvision) and override wg_config +
                 // address/dns/mtu after bootstrap, since the user entered none.
@@ -1255,10 +1191,6 @@ class TunnelManager: ObservableObject {
             apply(manager)
 
             try await Self.saveReloadingIfStale(manager, reapply: apply)
-            // Diagnostic for exactly the channel this build is fighting for:
-            // the extension logs what it received, the app what it sent.
-            SharedLogger.shared.log("[AppDebug] connect: app_group=\(AppGroup.current ?? "nil") "
-                + "keychain_group=\(SharedKeychain.accessGroup ?? "nil")")
 
             // NECP settle delay before startVPNTunnel.
             //
@@ -1374,8 +1306,9 @@ class TunnelManager: ObservableObject {
         try? session.sendProviderMessage(msg) { _ in }
     }
 
-    /// Push the inner traffic summary toggle to a RUNNING extension — same
-    /// reasoning as the switch above: no reconnect just to start measuring.
+    /// Push the inner traffic line's switch (Settings › Advanced) to a RUNNING
+    /// extension, as the switch above is. proxyConfig carries it for the next
+    /// connect; a tunnel that is not up reads it from UserDefaults at its start.
     func applyInnerTrafficLog() {
         let on = UserDefaults.standard.bool(forKey: "innerTrafficLog")
         guard let session = manager?.connection as? NETunnelProviderSession,
@@ -1584,12 +1517,12 @@ class TunnelManager: ObservableObject {
             // check was scoped to `errorMessage =`, so a bare framework string
             // published as `directModeError` slipped past. saveToPreferences()
             // here refuses for exactly the same reasons it refuses on connect.
-            directModeError = Self.failureText(String(localized: "Could not switch routing"), error)
+            directModeError = Self.failureText("Could not switch routing", error)
             // The in-memory restore above fixes the object we hold; re-reading
             // fixes anything else that moved. Only then may the switch refresh.
             try? await manager.loadFromPreferences()
             refreshDirectMode()
-            return .failed(directModeError ?? String(localized: "Could not switch routing."))
+            return .failed(directModeError ?? "Could not switch routing.")
         }
 
         // 🎯 THE EXTENSION ALSO WATCHES THE PROFILE ITSELF (KVO on
@@ -1599,10 +1532,6 @@ class TunnelManager: ObservableObject {
         // landed, and undoing it would switch the routes a second time. So the
         // message is sent, its answer is WAITED for, and when it does not come
         // the extension is ASKED what the routes actually are.
-        // Stamp the question BEFORE the profile save and the message: KVO can
-        // apply the new routes during saveToPreferences, so an answer stamped
-        // after the message could be older than the apply it describes.
-        let askedAt = t0
         let ack = await confirmDirectApplied(direct)
         refreshDirectMode()
         // 🚨 THE TWO DIRECTIONS ARE NOT SYMMETRIC, which is why an unconfirmed
@@ -1654,67 +1583,14 @@ class TunnelManager: ObservableObject {
             return .unconfirmed(directModeError ?? "Routing could not be confirmed.")
         case .silent:
             note("⚠️ the extension did not answer, twice — the state of the routes is UNKNOWN")
-            // The reply channel is refused on a re-signed build. The extension
-            // parks the routes it ACTUALLY applied in the shared container and
-            // the keychain; give the write a moment, then read every channel.
-            var applied: Bool?
-            for attempt in 0..<3 {
-                if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
-                }
-                if let value = mirroredDirect(notBefore: askedAt) {
-                    applied = value
-                    break
-                }
-            }
-            if let applied {
-                if applied == direct {
-                    directModeError = nil
-                    note("confirmed by the mirror: routes are "
-                        + (applied ? "DIRECT — traffic goes around the tunnel" : "tunnelled"))
-                    return .confirmed
-                }
-                adoptDirectMode(applied)
-                await directChangeUnconfirmed(
-                    wanted: direct,
-                    message: direct
-                        ? "Routing did not switch — traffic is still going through the tunnel."
-                        : "Routing did not switch back — traffic was still going around the tunnel.",
-                    from: source)
-                return .unconfirmed(directModeError ?? "Routing could not be confirmed.")
-            }
-            // No answer on ANY channel. That is absence of data, not evidence
-            // of a leak: reconnecting here ends a healthy session on a guess —
-            // exactly the behaviour reported when leaving DIRECT. The switch
-            // keeps the error and the next change re-checks the routes.
-            directModeError = "Не удалось подтвердить маршрутизацию: расширение не отвечает, состояние неизвестно."
-            return .unconfirmed(directModeError!)
+            await directChangeUnconfirmed(
+                wanted: direct,
+                message: direct
+                    ? "No answer from the tunnel — routing may not have switched."
+                    : "No answer from the tunnel — routing may still be bypassed.",
+                from: source)
+            return .unconfirmed(directModeError ?? "Routing could not be confirmed.")
         }
-    }
-
-    /// The applied routing state from whichever channel this build can use:
-    /// the App Group file first, the keychain second. The two processes can be
-    /// signed into DIFFERENT App Groups (a re-signer's groups are per-bundle),
-    /// and the keychain group is the one both signatures share.
-    private func mirroredDirect(notBefore: Date) -> Bool? {
-        if let value = DirectMirror.read(from: AppGroup.containerURL, notBefore: notBefore) {
-            return value
-        }
-        for url in AppGroup.allContainerURLs {
-            if let value = DirectMirror.read(from: url, notBefore: notBefore) { return value }
-        }
-        guard let data = SharedKeychain.read(account: "direct"),
-              let text = String(data: data, encoding: .utf8),
-              let newline = text.firstIndex(of: "\n"),
-              let writtenAt = Double(text[..<newline])
-        else { return nil }
-        let now = Date().timeIntervalSince1970
-        guard writtenAt >= notBefore.timeIntervalSince1970 - DirectMirror.skew,
-              writtenAt <= now + DirectMirror.skew,
-              now - writtenAt <= 300,
-              let value = Int(text[text.index(after: newline)...])
-        else { return nil }
-        return value != 0
     }
 
     /// A routing change that was not confirmed. Surfaces it under the switch,
@@ -2169,7 +2045,7 @@ class TunnelManager: ObservableObject {
                 observeStatus(existing)
             }
         } catch {
-            errorMessage = Self.failureText(String(localized: "Failed to load VPN config"), error)
+            errorMessage = Self.failureText("Failed to load VPN config", error)
         }
     }
 
@@ -2456,7 +2332,7 @@ class TunnelManager: ObservableObject {
                     // If the extension self-stopped due to a rejected VKAuth
                     // cookie, it wrote the reason to the App Group before
                     // cancelling — surface it (and clear it so it shows once).
-                    if let shared = UserDefaults(suiteName: AppEntitlements.sharedGroup),
+                    if let shared = UserDefaults(suiteName: "group.com.vkturnproxy.app"),
                        let ae = shared.string(forKey: "vkauth_error"), !ae.isEmpty {
                         self.errorMessage = "Сессия VK отклонена или истекла. Войдите заново в Настройках."
                         shared.removeObject(forKey: "vkauth_error")
@@ -2512,7 +2388,7 @@ class TunnelManager: ObservableObject {
                                     SharedLogger.shared.log("[AppDebug] the start was cancelled by the user's Disconnect — shown as a notice, not an error")
                                     self.noticeMessage = DisconnectReasonGate.cancelledByUserText
                                 } else {
-                                    self.errorMessage = Self.failureText(String(localized: "The tunnel stopped"), stop)
+                                    self.errorMessage = Self.failureText("The tunnel stopped", stop)
                                 }
                             }
                         }
@@ -2563,7 +2439,7 @@ class TunnelManager: ObservableObject {
                       self.disconnectGate.mayPublish(fetchedUnder: generation,
                                                      messageNow: self.errorMessage)
                 else { return }
-                self.errorMessage = Self.failureText(String(localized: "The tunnel had stopped"), stop)
+                self.errorMessage = Self.failureText("The tunnel had stopped", stop)
             }
         }
     }
@@ -2688,12 +2564,7 @@ class TunnelManager: ObservableObject {
     }
 
     private func fetchStats() {
-        guard let session = manager?.connection as? NETunnelProviderSession else {
-            // No IPC endpoint at all (the re-signed case): the mirror is the
-            // only source. Same freshness rule as every other fallback path.
-            adoptSharedStatsIfFresh()
-            return
-        }
+        guard let session = manager?.connection as? NETunnelProviderSession else { return }
         guard let msg = "get_stats".data(using: .utf8) else { return }
         // Watchdog: sendProviderMessage can fail two ways — it throws (caught
         // below), or it is accepted and the reply never arrives. On a
@@ -2715,32 +2586,13 @@ class TunnelManager: ObservableObject {
         if status == .connected {
             missedStatsPolls += 1
             if missedStatsPolls >= 5 {
-                // Try the mirror FIRST. When it answers, the counters are
-                // live and there is nothing to warn about — flipping the
-                // banner on every fifth poll would make a working fallback
-                // look like a broken channel.
-                if !adoptSharedStatsIfFresh() {
-                    noteStatsChannelDown("no reply to \(missedStatsPolls) consecutive polls")
-                }
+                noteStatsChannelDown("no reply to \(missedStatsPolls) consecutive polls")
             }
         }
         do {
             try session.sendProviderMessage(msg) { [weak self] response in
                 Task { @MainActor in
-                    guard let self = self else { return }
-                    guard let data = response else {
-                        // Accepted but unanswered: same refusal, same fallback.
-                        self.adoptSharedStatsIfFresh()
-                        return
-                    }
-                    // "{}" is the Go side's answer for a handle it no longer
-                    // knows — not a measurement. Decoding it would publish
-                    // zeroes as if they were read from the tunnel.
-                    let text = String(data: data, encoding: .utf8) ?? ""
-                    guard !text.isEmpty, text != "{}" else {
-                        self.adoptSharedStatsIfFresh()
-                        return
-                    }
+                    guard let self = self, let data = response else { return }
                     if let newStats = try? JSONDecoder().decode(TunnelStats.self, from: data) {
                         self.missedStatsPolls = 0
                         self.live.statsReceivedOnce = true
@@ -2884,11 +2736,10 @@ class TunnelManager: ObservableObject {
                 }
             }
         } catch {
-            // The most common refusal on a re-signed build ("not entitled to
-            // establish IPC") throws rather than answering nothing. Read the
-            // mirror before declaring the channel down — otherwise the user
-            // waits five polls (and a banner) for data that is already there.
-            if adoptSharedStatsIfFresh() { return }
+            // Before, this was swallowed with "Extension might not be running"
+            // — true during startup, but it also hid a permanent IPC denial for
+            // the entire session. Record it; the UI shows "—" rather than a
+            // fabricated 0.
             noteStatsChannelDown("sendProviderMessage failed: \(error.localizedDescription)")
         }
 
@@ -3065,7 +2916,7 @@ class TunnelManager: ObservableObject {
     /// Still NOT included in connection links: device identity, not deployment
     /// config, so two devices never collide on the server's WG-peer pool.
     private func wrapADeviceID() -> String {
-        let suite = UserDefaults(suiteName: AppEntitlements.sharedGroup)
+        let suite = UserDefaults(suiteName: "group.com.vkturnproxy.app")
         if let existing = suite?.string(forKey: "wrapADeviceID"), !existing.isEmpty {
             return existing
         }
@@ -3082,7 +2933,7 @@ class TunnelManager: ObservableObject {
     /// connect would work exactly once and then be DENIED:device_mismatch
     /// (user-caught 2026-09-06); this is WRAP-A's wrapADeviceID() for csqtt.
     private func csqttFallbackDeviceID() -> String {
-        let suite = UserDefaults(suiteName: AppEntitlements.sharedGroup)
+        let suite = UserDefaults(suiteName: "group.com.vkturnproxy.app")
         if let existing = suite?.string(forKey: "csqttDeviceID"), !existing.isEmpty {
             return existing
         }
@@ -3095,7 +2946,8 @@ class TunnelManager: ObservableObject {
     private func buildProxyConfig(
         config: TunnelConfig,
         vkHostIPs: [String: [String]] = [:],
-        seededTURN: (address: String, username: String, password: String)? = nil
+        seededTURN: (address: String, username: String, password: String)? = nil,
+        seedAddresses: [String] = []
     ) -> String {
         var dict: [String: Any] = [
             "vk_link": config.vkLink,
@@ -3106,6 +2958,7 @@ class TunnelManager: ObservableObject {
             "uplink_synth_mbit": config.uplinkSynthMbit,
             "uplink_synth_sec": config.uplinkSynthSec,
             "memstats_fast_ticks": config.memstatsFastTicks,
+            // The once-a-minute inner traffic line — every transport reads it.
             "inner_traffic_log": config.innerTrafficLog,
             // The rate rides the config so the choice survives a reconnect; 0 = off,
             // which is exactly what the Go side's PaceOff means. The burst is not a
@@ -3166,11 +3019,8 @@ class TunnelManager: ObservableObject {
             dict["vk_host_ips"] = vkHostIPs
         }
         if let s = seededTURN {
-            dict["seeded_turn"] = [
-                "address": s.address,
-                "username": s.username,
-                "password": s.password
-            ]
+            dict["seeded_turn"] = SeededTURNConfig.object(address: s.address, username: s.username,
+                                                          password: s.password, addresses: seedAddresses)
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
@@ -3281,7 +3131,7 @@ class TunnelManager: ObservableObject {
     // MARK: - Pre-bootstrap captcha probe
 
     enum ProbeResult {
-        case ok(address: String, username: String, password: String)
+        case ok(address: String, username: String, password: String, addresses: [String])
         case captcha(url: String, sid: String, ts: Double, attempt: Double, token1: String, clientID: String, isRateLimit: Bool)
         case cookieRejected(message: String)
         case callUnavailable(code: Int, message: String)
@@ -3342,7 +3192,8 @@ class TunnelManager: ObservableObject {
                 return .ok(
                     address: dict["turn_address"] as? String ?? "",
                     username: dict["turn_username"] as? String ?? "",
-                    password: dict["turn_password"] as? String ?? ""
+                    password: dict["turn_password"] as? String ?? "",
+                    addresses: SeededTURNConfig.probeAddresses(dict["turn_addresses"])
                 )
             case "captcha":
                 return .captcha(
@@ -3683,8 +3534,11 @@ struct TunnelConfig {
     // Carried here so it survives a reconnect; the live path that avoids one is
     // TunnelManager.applyMemstatsFastTicks(). Default false.
     var memstatsFastTicks: Bool = false
-    /// Once-a-minute inner traffic summary. Settings › Advanced › Logging;
-    /// carried through a reconnect, live path `applyInnerTrafficLog()`.
+    // innerTrafficLog: the once-a-minute line of what the device's own traffic
+    // meets inside the tunnel (connections asked / answered / silent, DNS,
+    // other UDP — counts only). Settings › Advanced › Logging. Carried here so
+    // it survives a reconnect; the live path is
+    // TunnelManager.applyInnerTrafficLog(). Default false.
     var innerTrafficLog: Bool = false
     /// The uplink pacer's rate in KiB/s of counted bytes per allocation, 0 = off
     /// (Settings › Advanced). DEFAULT OFF — and the default lives here as well as

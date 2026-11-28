@@ -103,12 +103,14 @@ final class SubscriptionStore: ObservableObject {
             var identity = sub.deviceID
             if identity == nil || identity!.isEmpty {
                 identity = self.identity(in: profiles(from: parsed, subscription: id, identity: nil,
-                                                      connections: sub.numConnections))
+                                                      connections: sub.numConnections,
+                                                      overrides: sub.connOverrides))
                     ?? UUID().uuidString
                 subscriptions[index].deviceID = identity
             }
             let final = profiles(from: parsed, subscription: id, identity: identity,
-                                 connections: sub.numConnections)
+                                 connections: sub.numConnections,
+                                 overrides: sub.connOverrides)
             _ = ServerStore.shared.replaceSubscriptionServers(id, with: final)
             subscriptions[index].lastUpdated = Date()
             subscriptions[index].lastError = nil
@@ -162,7 +164,8 @@ final class SubscriptionStore: ObservableObject {
     private func profiles(from servers: [SubscriptionServer],
                           subscription id: UUID,
                           identity: String?,
-                          connections: Int? = nil) -> [ServerProfile] {
+                          connections: Int? = nil,
+                          overrides: [String: Int]? = nil) -> [ServerProfile] {
         var out: [ServerProfile] = []
         for server in servers {
             guard let link = try? BackupManager.parseConnectionLinkString(server.link) else {
@@ -174,13 +177,12 @@ final class SubscriptionStore: ObservableObject {
             if profile.serverName.isEmpty { profile.serverName = "Server" }
             profile.subscriptionId = id
             profile.remoteKey = server.remoteKey
-            // The subscription's own "conn" overrides whatever the link or the
-            // profile default said. A link carries no connections today, but
-            // the override is applied AFTER ServerProfile(link:) on purpose:
-            // the number belongs to the subscription, and a future link field
-            // must not quietly win over the value the user chose here.
-            if let connections, connections > 0 {
-                profile.numConnections = min(max(connections, 1), TunnelConfig.anonConnCap)
+            // Число подключений: сначала значение, заданное ДЛЯ ЭТОГО сервера
+            // в меню подписки, затем общее для подписки (из листа добавления),
+            // иначе — то, что принесла ссылка.
+            let chosen = overrides?[server.remoteKey] ?? connections
+            if let chosen, chosen > 0 {
+                profile.numConnections = min(max(chosen, 1), TunnelConfig.anonConnCap)
             }
             if let identity, !identity.isEmpty {
                 profile.deviceID = identity
@@ -191,28 +193,36 @@ final class SubscriptionStore: ObservableObject {
         return out
     }
 
-    /// Set (or clear, with nil) the "conn" applied to every server of a
-    /// subscription. The change lands on the profiles the subscription already
-    /// owns, so the user sees it at once instead of waiting for the next
-    /// refresh — and it survives the refresh because the value lives on the
-    /// subscription, not on the profiles.
+    /// Задаёт число подключений ОДНОМУ серверу подписки (nil — «Авто»).
     ///
-    /// Clearing to "Auto" deliberately does NOT rewrite the profiles: their
-    /// current value is the only remaining record of what they had, and
-    /// picking a number here is a deliberate act, not a default worth losing.
-    /// The next refresh then re-reads each server's own value.
-    func setNumConnections(_ id: UUID, _ value: Int?) {
-        guard let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
+    /// Значение живёт на подписке (`connOverrides`), а не только на профиле:
+    /// обновление подписки пересоздаёт профили, и запись в один профиль
+    /// исчезла бы при первом же refresh. Здесь же оно сразу применяется к
+    /// профилю, чтобы пользователь увидел эффект без ожидания обновления.
+    func setConnections(_ subscription: UUID, remoteKey: String, value: Int?) {
+        guard let index = subscriptions.firstIndex(where: { $0.id == subscription }) else { return }
         let clamped = value.map { min(max($0, 1), TunnelConfig.anonConnCap) }
-        subscriptions[index].numConnections = clamped
-        for var profile in ServerStore.shared.servers(for: id) {
-            if let clamped { profile.numConnections = clamped }
-            ServerStore.shared.update(profile)
+        var overrides = subscriptions[index].connOverrides ?? [:]
+        if let clamped { overrides[remoteKey] = clamped } else { overrides.removeValue(forKey: remoteKey) }
+        subscriptions[index].connOverrides = overrides.isEmpty ? nil : overrides
+
+        for var profile in ServerStore.shared.servers(for: subscription) where profile.remoteKey == remoteKey {
+            if let clamped {
+                profile.numConnections = clamped
+                ServerStore.shared.update(profile)
+            }
         }
         save()
-        SharedLogger.shared.log("[AppDebug] subscription conn: \(subscriptions[index].hostLabel) → "
-            + (clamped.map(String.init) ?? "auto")
-            + " for \(ServerStore.shared.servers(for: id).count) server(s)")
+        SharedLogger.shared.log("[AppDebug] subscription conn \(remoteKey.prefix(24)) → "
+            + (clamped.map(String.init) ?? "auto"))
+    }
+
+    /// Число подключений, которое сейчас действует для сервера подписки.
+    /// Профиль — источник истины: он же уходит в туннель.
+    func connections(_ subscription: UUID, remoteKey: String) -> Int? {
+        ServerStore.shared.servers(for: subscription)
+            .first { $0.remoteKey == remoteKey }?
+            .numConnections
     }
 
     private func identity(in profiles: [ServerProfile]) -> String? {

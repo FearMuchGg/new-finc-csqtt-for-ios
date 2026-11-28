@@ -24,13 +24,6 @@ struct AdvancedView: View {
     /// nothing here is @AppStorage, so the pop rule does not apply to it.
     @ObservedObject private var tunnel = TunnelManager.shared
 
-    /// Cosmetic layer (Design/): the window scheme, the glass surfaces, the
-    /// animations and the haptics. Read by VKTurnProxyApp for the scheme and by
-    /// the design modifiers for the rest, so every switch takes effect on the
-    /// next render rather than at relaunch.
-    @AppStorage(CSQTTTheme.Key.appearance) private var appearance = CSQTTAppearance.system.rawValue
-    @AppStorage(CSQTTTheme.Key.haptics) private var haptics = true
-
     /// Live Activity master switch (GitHub issue #64). Default OFF — the feature
     /// is opt-in: it puts a persistent card on the Lock Screen and, on iOS 17+,
     /// controls that can disconnect the tunnel or switch servers from there.
@@ -76,35 +69,13 @@ struct AdvancedView: View {
     /// HERE, never in ContentView.
     @AppStorage("memstatsFastTicks") private var memstatsFastTicks = false
 
-    /// Once-a-minute summary of what the phone's own traffic meets inside the
-    /// tunnel. Same rule as the keys above: declared HERE, default off.
+    /// The once-a-minute line of what this device's own traffic meets inside
+    /// the tunnel (pkg/proxy/innertraffic.go). Off by default. Same rule as the
+    /// keys above: declared HERE, never in ContentView.
     @AppStorage("innerTrafficLog") private var innerTrafficLog = false
 
     var body: some View {
         Form {
-            Section {
-                Picker("csqtt.appearance.title", selection: $appearance) {
-                    ForEach(CSQTTAppearance.allCases) { option in
-                        Text(option.title).tag(option.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                Toggle("csqtt.appearance.haptics", isOn: $haptics)
-                    // Only persist here. Do NOT play a confirmation tap when
-                    // switched ON: the user tests the switch by toggling it,
-                    // and a buzz on ON reads as "the setting does not turn
-                    // off". The system's own UISwitch/Picker clicks are not
-                    // ours to silence.
-                    .onChange(of: haptics) { enabled in
-                        UserDefaults.standard.set(enabled, forKey: CSQTTTheme.Key.haptics)
-                    }
-            } header: {
-                Text("csqtt.appearance.title")
-            } footer: {
-                Text("csqtt.appearance.footer")
-            }
-
             Section {
                 Toggle("Enable", isOn: $liveActivityEnabled)
                     // Apply immediately rather than at the next status change:
@@ -244,13 +215,16 @@ struct AdvancedView: View {
                         TunnelManager.shared.applyMemstatsFastTicks()
                     }
                 Toggle("Inner traffic summary every minute", isOn: $innerTrafficLog)
+                    // Pushed to a running tunnel too, for the same reason: the
+                    // moment worth recording is usually already under way.
+                    // proxyConfig carries the value for the next connect.
                     .onChange(of: innerTrafficLog) { _ in
                         TunnelManager.shared.applyInnerTrafficLog()
                     }
             } header: {
                 Text("Logging")
             } footer: {
-                Text("Writes the memory and queue lines once a second instead of once every ten — the resolution needed to see what happens inside a single second of a transfer. Takes effect immediately, on a tunnel that is already connected.\n\nLeave it off for everyday use: the log fills about ten times faster, so it starts discarding its oldest entries after roughly half a day instead of several. Turn it on for a measurement, then off.")
+                Text("Writes the memory and queue lines once a second instead of once every ten — the resolution needed to see what happens inside a single second of a transfer. Takes effect immediately, on a tunnel that is already connected.\n\nLeave it off for everyday use: the log fills about ten times faster, so it starts discarding its oldest entries after roughly half a day instead of several. Turn it on for a measurement, then off.\n\nThe inner traffic summary adds one line a minute saying what this device's own traffic met inside the tunnel: connections asked, answered and left without an answer, DNS questions, other UDP. Counts only — no address, no name, nothing of a packet's content. It shows whether the internet answers through the tunnel when its own connections all look healthy. Takes effect immediately, on a tunnel that is already connected.")
             }
         }
         .navigationTitle("Advanced")

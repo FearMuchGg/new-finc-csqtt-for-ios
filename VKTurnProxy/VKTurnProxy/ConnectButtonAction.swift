@@ -13,9 +13,6 @@
 
 import Foundation
 import NetworkExtension
-// `LocalizedStringKey` lives in SwiftUI: the label below is a catalog key, not
-// a plain String, so this file needs the import (build 500 failed without it).
-import SwiftUI
 
 enum ConnectButtonAction: Equatable {
     case connect
@@ -32,10 +29,7 @@ enum ConnectButtonAction: Equatable {
         }
     }
 
-    /// A LOCALIZED key, not a plain String. `Text(String)` is never looked up
-    /// in the string catalog — that is why the button read "Connect" in an
-    /// otherwise Russian UI until build 500.
-    var label: LocalizedStringKey {
+    var label: String {
         switch self {
         case .connect: return "Connect"
         case .disconnect: return "Disconnect"

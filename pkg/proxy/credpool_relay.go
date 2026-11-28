@@ -35,6 +35,7 @@ func (cp *credPool) setOverride(o turnOverride) {
 		log.Printf("credpool: TURN relay override: cookie mode — %s takes every slot after the %d fixed entr(ies); the %d entr(ies) after it are not used", TURNServersVK, len(fixed), len(o.servers)-len(fixed)-1)
 	}
 	cp.override = o
+	cp.peerProbe = relayHandshakeProbe{}
 	cp.growForListLocked() // the fixed entries add to the VK slots
 	// Cookie mode under a list: every slot asks the list afresh, in order —
 	// its stored address when the list names it and no slot holds it, else a
@@ -185,6 +186,12 @@ func (cp *credPool) hasRelayLocked(slot int) bool {
 // mark), or — with every candidate marked — the one longest due for a re-try,
 // reserved for this connection. ok=false: nothing to dial now.
 func (cp *credPool) pickAddrLocked(slot, connIdx int) (string, bool) {
+	if probeSlot, addr, ok := cp.peerProbeChoiceLocked(connIdx); ok && probeSlot == slot {
+		return addr, true
+	}
+	if _, addr, _ := cp.peerRecoveryChoiceLocked(slot); addr != "" {
+		return addr, true
+	}
 	cands := cp.candidatesLocked(slot)
 	if alive := cp.health.alive(cands); len(alive) > 0 {
 		if addr, ok := cp.unlimitedFirstLocked(alive); ok {
@@ -197,6 +204,109 @@ func (cp *credPool) pickAddrLocked(slot, connIdx int) (string, bool) {
 		log.Printf("credpool: conn %d: every relay of slot %d is marked unreachable (%s) — trying %s again", connIdx, slot, cp.health.deadList(cands), addr)
 	}
 	return addr, ok
+}
+
+// peerRecoveryChoiceLocked gives the earliest due peer mark one new attempt
+// from a usable credential. Pass -1 to look across the pool. Only hand-out
+// advances the backoff, so selection and logging cannot consume an attempt.
+// A single connection cannot corroborate its own failure. It can use the
+// initial alternate probe, subject to that probe's backoff on reconnects.
+//
+// 🚫 Not for a bootstrap's connection while the slot has another relay it
+// can SEAT a connection on (cp.bootstraps, beginBootstrap): that connection
+// is ALONE — every other one waits for it — so a check of a relay that is
+// still broken costs the whole tunnel the handshake's deadline and the
+// bootstrap's pause (a phone, 2026-11-18: behind a ForceReconnect the due
+// check went to conn 0 and forty connections came up 21 s later instead of
+// one). With nothing else the slot can dial NOW the check is still the only
+// way up, and is given: an unmarked relay that is full, benched behind a 486
+// or inside its clock is no alternative (a review of the first cut, which
+// asked only whether one was unmarked — the bootstrap parked, or minted,
+// with a due check in hand).
+func (cp *credPool) peerRecoveryChoiceLocked(onlySlot int) (slot int, relay string, nextDue time.Time) {
+	if len(cp.health.peerFailed) == 0 {
+		return -1, "", time.Time{}
+	}
+	now := cp.health.now()
+	first, end := 0, min(len(cp.pool), cp.size)
+	if onlySlot >= 0 {
+		first, end = onlySlot, min(end, onlySlot+1)
+	}
+	slot = -1
+	for i := first; i < end; i++ {
+		if cp.configuredOffLocked(i) {
+			continue
+		}
+		cands := cp.candidatesLocked(i)
+		if cp.bootstraps > 0 && cp.hasSeatableAliveLocked(i, cands) {
+			continue
+		}
+		for _, candidate := range cands {
+			due := cp.health.peerRecoveryDueAt(candidate)
+			if due.IsZero() || !cp.freshOnLocked(i, candidate) || now.Before(cp.markLocked(i, candidate)) || !cp.roomOnLocked(i, candidate) {
+				continue
+			}
+			if nextDue.IsZero() || due.Before(nextDue) {
+				slot, relay, nextDue = i, candidate, due
+			}
+		}
+	}
+	if nextDue.After(now) {
+		return -1, "", nextDue
+	}
+	return slot, relay, time.Time{}
+}
+
+// hasSeatableAliveLocked: one of cands is unmarked AND slot's credential can
+// seat a connection on it now (seatableOnLocked: its clock, its bench, its
+// room there). Caller holds cp.mu.
+func (cp *credPool) hasSeatableAliveLocked(slot int, cands []string) bool {
+	for _, a := range cp.health.alive(cands) {
+		if cp.seatableOnLocked(slot, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// beginBootstrap and endBootstrap bracket the stretch in which ONE connection
+// is brought up alone and every other waits for it (Proxy.startConnections: a
+// start, a ForceReconnect). A count, not a flag: a ForceReconnect may begin a
+// second bootstrap before the first has returned. While it is above zero the
+// recovery check stands back (peerRecoveryChoiceLocked, pickAcquireSlotLocked).
+func (cp *credPool) beginBootstrap() {
+	cp.mu.Lock()
+	cp.bootstraps++
+	cp.mu.Unlock()
+}
+
+func (cp *credPool) endBootstrap() {
+	cp.mu.Lock()
+	if cp.bootstraps > 0 {
+		cp.bootstraps--
+	}
+	cp.mu.Unlock()
+}
+
+// bootstrapBracket is ONE bootstrap, ended exactly once however often its end
+// is asked for — startConnections ends it where conn 0's attempts end AND by
+// a defer, and a second end must not close a bootstrap another
+// startConnections has begun meanwhile.
+type bootstrapBracket struct {
+	cp   *credPool
+	open bool
+}
+
+func (cp *credPool) bootstrap() *bootstrapBracket {
+	cp.beginBootstrap()
+	return &bootstrapBracket{cp: cp, open: true}
+}
+
+func (b *bootstrapBracket) end() {
+	if b.open {
+		b.open = false
+		b.cp.endBootstrap()
+	}
 }
 
 // relayPace: the pace the override list gives the relay at addr, in KiB/s
@@ -249,6 +359,10 @@ func (cp *credPool) cursorPickLocked(alive []string, connIdx int) string {
 func (cp *credPool) relayParkLocked(connIdx, slot int) *poolParkError {
 	cands := cp.candidatesLocked(slot)
 	_, _, due := cp.health.probe(cands)
+	_, _, peerDue := cp.peerRecoveryChoiceLocked(slot)
+	if !peerDue.IsZero() && (due.IsZero() || peerDue.Before(due)) {
+		due = peerDue
+	}
 	cp.armHealthWakeLocked(due)
 	wait := "a re-try is out on another connection"
 	if !due.IsZero() {
@@ -366,6 +480,10 @@ func (cp *credPool) stampLocked() uint64 {
 // after a mint with the connection's previous stamp, and a late notice of an
 // old mark ended the new session). A scan pins that get seats nothing bare.
 func (cp *credPool) handOutLocked(connIdx, slot int, addr string) uint64 {
+	cp.claimPeerProbeLocked(connIdx, slot, addr)
+	if cp.health.claimPeerRecovery(addr) {
+		log.Printf("credpool: conn %d: checking peer handshake recovery via relay %s", connIdx, addr)
+	}
 	cp.seatLocked(slot, addr)
 	return cp.stampHandOutLocked(connIdx)
 }
@@ -440,7 +558,8 @@ func (cp *credPool) noteVKAnsweredLocked(start time.Time) {
 // relay ends the pause. It reports whether the credential can be dialled.
 func (cp *credPool) noteMintLocked(slot int) bool {
 	cands := cp.candidatesLocked(slot)
-	if cp.health.hasCandidate(cands) {
+	recoverySlot, _, peerDue := cp.peerRecoveryChoiceLocked(slot)
+	if cp.health.hasCandidate(cands) || recoverySlot >= 0 {
 		cp.deadMintPause = 0
 		return true
 	}
@@ -450,6 +569,7 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 		cp.deadMintPause *= 2
 	}
 	cp.deadMintUntil = cp.health.now().Add(cp.deadMintPause)
+	cp.armHealthWakeLocked(peerDue)
 	log.Printf("credpool: the fresh credential in slot %d names only relays marked unreachable (%s) — kept, and no mint for %s", slot, cp.health.deadList(cands), cp.deadMintPause)
 	cp.armHealthWakeLocked(cp.deadMintUntil)
 	return false
@@ -461,7 +581,8 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // to come due, a mark to clear or the pause to end. nil: carry on to a mint.
 func (cp *credPool) healthParkLocked() error {
 	now := cp.health.now()
-	blocked, nextDue := 0, time.Time{}
+	_, _, nextDue := cp.peerRecoveryChoiceLocked(-1)
+	blocked := 0
 	for i := range cp.pool {
 		if !cp.isFreshLocked(i) || cp.usableLocked(i) || cp.configuredOffLocked(i) {
 			continue
@@ -526,8 +647,14 @@ func (cp *credPool) pathChangedHealthLocked() {
 	if n := cp.deadCountLocked(); n > 0 {
 		log.Printf("credpool: path changed — %d relay mark(s) cleared (they were about the old network)", n)
 	}
+	if n := len(cp.health.peerFailed); n > 0 {
+		log.Printf("credpool: path changed — %d peer handshake mark(s) cleared (they were about the old network)", n)
+	}
 	cp.health.pathChanged()
 	cp.cursor = map[int]int{}
+	cp.peerHandshakes = map[int]peerHandshake{}
+	cp.peerFailures = map[string]handshakeObservation{}
+	cp.peerProbe = relayHandshakeProbe{}
 	cp.deadMintUntil, cp.deadMintPause = time.Time{}, 0
 	go cp.reresolveOverride("path change", false) // the new network may see another DNS answer (#105)
 }
@@ -590,6 +717,7 @@ func (cp *credPool) reresolveOverride(reason string, limited bool) {
 		return
 	}
 	cp.override.servers, cp.override.quotas, cp.override.paces = next.servers, next.quotas, next.paces // the name's fields on its new IPs — the paces too (the user's review of 9d58dda)
+	cp.peerProbe = relayHandshakeProbe{}
 	servers = next.servers
 	if cp.mode == credCacheModeCookie {
 		cp.growForListLocked()               // more fixed entries: more slots, VK's kept

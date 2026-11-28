@@ -23,10 +23,6 @@ final class ServerStore: ObservableObject {
     private let d = UserDefaults.standard
     private let serversKey = "servers_v1"
     private let activeKey = "activeServerId"
-    /// A blob that exists but does not decode, kept before the store is rebuilt.
-    /// Diagnostic only: nothing reads it back, but it makes a corrupted store
-    /// recoverable instead of silently overwritten.
-    private let corruptKey = "servers_v1.corrupt"
 
     // The flat per-server keys projected/migrated. GLOBAL keys (vkLink, VKAuth,
     // forceLegacyCaptcha) are deliberately absent from these tables.
@@ -71,12 +67,6 @@ final class ServerStore: ObservableObject {
                 activeServerId = decoded[0].id
             }
         } else {
-            // A blob that exists but does not decode is PRESERVED before the
-            // store is rebuilt below: persist() would otherwise overwrite every
-            // server the user configured with a fresh "Server1".
-            if let broken = d.data(forKey: serversKey) {
-                d.set(broken, forKey: corruptKey)
-            }
             // First launch (or an unreadable store): capture the user's existing
             // single config from the flat keys as "Server1".
             let s = Self.serverFromFlatKeys(name: "Server1")
@@ -89,7 +79,6 @@ final class ServerStore: ObservableObject {
         // / TunnelManager always read the active server's config. On first launch
         // this is a no-op (Server1 was built from those very keys).
         projectToFlatKeys(activeServer)
-        applyActiveVKLink()
         let s = activeServer
         SharedLogger.shared.log("[AppDebug] servers: \(servers.count) configured, active = \"\(s.serverName)\" [\(s.modeLabel)]")
     }
@@ -113,7 +102,7 @@ final class ServerStore: ObservableObject {
     /// ID was cleared by hand is repaired too — an empty device ID is never
     /// valid for GETCONF.
     private static var legacyWrapADeviceID: String? {
-        let v = UserDefaults(suiteName: AppEntitlements.sharedGroup)?.string(forKey: "wrapADeviceID")
+        let v = UserDefaults(suiteName: "group.com.vkturnproxy.app")?.string(forKey: "wrapADeviceID")
         return (v?.isEmpty == false) ? v : nil
     }
 
@@ -196,55 +185,8 @@ final class ServerStore: ObservableObject {
         guard servers.contains(where: { $0.id == id }) else { return }
         activeServerId = id
         persist()
-        applyActiveVKLink()
         let s = activeServer
         SharedLogger.shared.log("[AppDebug] active server → \"\(s.serverName)\" [\(s.modeLabel)]")
-    }
-
-    /// The tunnel reads `vkLink` from UserDefaults at connect time. A profile
-    /// imported from a subscription carries its own hash. 🚨 The global value
-    /// is a POOL — one call link per line — so selecting a server must ADD its
-    /// link, never replace the pool with it: the other subscriptions' servers
-    /// keep their calls available, and a provider that reuses one hash for all
-    /// its servers contributes exactly one line.
-    private func applyActiveVKLink() {
-        mergeVKLinks([activeServer.vkLink])
-    }
-
-    private func currentVKLines() -> [String] {
-        (d.string(forKey: "vkLink") ?? "")
-            .split(whereSeparator: { $0.isNewline })
-            .map(String.init)
-            .filter { !$0.isEmpty }
-    }
-
-    /// Adds links to the global VK pool without disturbing the existing order.
-    func mergeVKLinks(_ links: [String]) {
-        let incoming = links
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !incoming.isEmpty else { return }
-        var lines = currentVKLines()
-        var changed = false
-        for link in incoming where !lines.contains(link) {
-            lines.append(link)
-            changed = true
-        }
-        guard changed else { return }
-        d.set(lines.joined(separator: "\n"), forKey: "vkLink")
-    }
-
-    /// Removes links that belonged only to profiles that no longer exist.
-    /// A link still carried by any remaining profile (manual or another
-    /// subscription) stays, so the pool never loses a live call.
-    private func pruneVKLinks(_ candidates: [String]) {
-        let unique = Set(candidates.filter { !$0.isEmpty })
-        guard !unique.isEmpty else { return }
-        let stillUsed = Set(servers.compactMap { $0.vkLink.isEmpty ? nil : $0.vkLink })
-        let current = currentVKLines()
-        let kept = current.filter { !unique.contains($0) || stillUsed.contains($0) }
-        guard kept != current else { return }
-        d.set(kept.joined(separator: "\n"), forKey: "vkLink")
     }
 
     func update(_ profile: ServerProfile) {
@@ -324,97 +266,6 @@ final class ServerStore: ObservableObject {
         return p
     }
 
-    // MARK: - Subscriptions
-
-    /// Replace one subscription's servers with a freshly parsed set.
-    ///
-    /// Merge by `remoteKey`, never by name or index: a provider may rename or
-    /// reorder servers between refreshes, and matching by position would
-    /// silently swap the settings under the user's active profile. The
-    /// existing UUID is preserved for a key that survives, so the active
-    /// selection and any pushed screen referring to it stay valid.
-    ///
-    /// Returns true when the ACTIVE server changed (removed, or replaced by a
-    /// fallback), so the caller can refresh the Live Activity and the screen.
-    @discardableResult
-    func replaceSubscriptionServers(_ subscriptionId: UUID,
-                                    with incoming: [ServerProfile]) -> Bool {
-        var byKey: [String: ServerProfile] = [:]
-        for profile in incoming {
-            guard let key = profile.remoteKey, !key.isEmpty else { continue }
-            byKey[key] = profile
-        }
-
-        let others = servers.filter { $0.subscriptionId != subscriptionId }
-        let existing = servers.filter { $0.subscriptionId == subscriptionId }
-        var existingByKey: [String: ServerProfile] = [:]
-        for profile in existing {
-            if let key = profile.remoteKey { existingByKey[key] = profile }
-        }
-
-        var merged: [ServerProfile] = []
-        for (key, var profile) in byKey {
-            if let old = existingByKey[key] {
-                // Keep the identity the rest of the app already knows.
-                profile.id = old.id
-            }
-            merged.append(profile)
-        }
-        merged.sort { $0.serverName.localizedCaseInsensitiveCompare($1.serverName) == .orderedAscending }
-
-        let activeWasManaged = servers.first(where: { $0.id == activeServerId })?.subscriptionId == subscriptionId
-        let activeSurvives = merged.contains { $0.id == activeServerId }
-        let removedLinks = existing.map(\.vkLink).filter { !$0.isEmpty }
-        let mergedLinks = merged.map(\.vkLink).filter { !$0.isEmpty }
-        servers = others + merged
-
-        var activeChanged = false
-        if activeWasManaged && !activeSurvives {
-            // The server the user was on vanished from the provider. Falling
-            // back to the first fresh one of the same subscription keeps them
-            // online; if the subscription is now empty, any other server wins.
-            if let next = merged.first ?? servers.first {
-                activeServerId = next.id
-                activeChanged = true
-            }
-        }
-        persist()
-        if activeChanged { projectToFlatKeys(activeServer) }
-        // The subscription's calls go into the shared pool; calls of profiles
-        // that no longer exist leave it.
-        mergeVKLinks(mergedLinks)
-        pruneVKLinks(removedLinks)
-        applyActiveVKLink()
-        SharedLogger.shared.log("[AppDebug] subscription \(subscriptionId.uuidString.prefix(8)): "
-            + "\(incoming.count) server(s), \(merged.count) applied")
-        return activeChanged
-    }
-
-    func removeSubscriptionServers(_ subscriptionId: UUID) {
-        let removed = servers.filter { $0.subscriptionId == subscriptionId }
-        guard !removed.isEmpty else { return }
-        let activeWasManaged = removed.contains { $0.id == activeServerId }
-        let removedLinks = removed.map(\.vkLink).filter { !$0.isEmpty }
-        servers.removeAll { $0.subscriptionId == subscriptionId }
-        if servers.isEmpty {
-            // Never leave the app without a profile: an empty set breaks
-            // activeServer's `servers[0]` and every screen behind it.
-            let fallback = ServerProfile()
-            servers = [fallback]
-            activeServerId = fallback.id
-        } else if activeWasManaged, let first = servers.first {
-            activeServerId = first.id
-        }
-        persist()
-        projectToFlatKeys(activeServer)
-        pruneVKLinks(removedLinks)
-        applyActiveVKLink()
-    }
-
-    func servers(for subscriptionId: UUID) -> [ServerProfile] {
-        servers.filter { $0.subscriptionId == subscriptionId }
-    }
-
     // MARK: - Naming helpers
 
     private func nextDefaultName() -> String {
@@ -430,5 +281,67 @@ final class ServerStore: ObservableObject {
         var n = 2
         while names.contains("\(base) \(n)") { n += 1 }
         return "\(base) \(n)"
+    }
+}
+
+// MARK: - Подписки
+
+extension ServerStore {
+    /// Все серверы одной подписки, в порядке, в котором они пришли.
+    func servers(for subscription: UUID) -> [ServerProfile] {
+        servers.filter { $0.subscriptionId == subscription }
+    }
+
+    /// Заменяет набор серверов подписки результатом обновления.
+    ///
+    /// Слияние идёт по `remoteKey` — нормализованной ссылке, а не по имени
+    /// или индексу: провайдер свободно меняет порядок и названия. У совпавшего
+    /// сервера сохраняются `id` (чтобы активный сервер и меню не «прыгали»),
+    /// число подключений, которое пользователь мог задать вручную, и
+    /// идентификатор устройства, который сервер уже выдал провайдеру.
+    @discardableResult
+    func replaceSubscriptionServers(_ id: UUID, with incoming: [ServerProfile]) -> Bool {
+        let previous = servers.filter { $0.subscriptionId == id }
+        var byKey: [String: ServerProfile] = [:]
+        for p in previous {
+            if let key = p.remoteKey { byKey[key] = p }
+        }
+
+        var merged: [ServerProfile] = []
+        for var p in incoming {
+            if let key = p.remoteKey, let old = byKey[key] {
+                p.id = old.id
+                if !old.deviceID.isEmpty { p.deviceID = old.deviceID }
+                if !old.csqttDeviceID.isEmpty { p.csqttDeviceID = old.csqttDeviceID }
+            }
+            merged.append(p)
+        }
+
+        // Ручные серверы и другие подписки остаются на месте; серверы этой
+        // подписки, которых провайдер больше не выдаёт, исчезают.
+        var next = servers.filter { $0.subscriptionId != id }
+        next.append(contentsOf: merged)
+        servers = next
+
+        if !servers.contains(where: { $0.id == activeServerId }) {
+            activeServerId = (merged.first ?? servers.first)?.id ?? activeServerId
+        }
+        persist()
+        return !merged.isEmpty
+    }
+
+    /// Удаляет всё, что подписка создала. Ручные серверы не трогаются.
+    func removeSubscriptionServers(_ id: UUID) {
+        let wasActive = servers.first(where: { $0.id == activeServerId })?.subscriptionId == id
+        servers.removeAll { $0.subscriptionId == id }
+        if servers.isEmpty {
+            // Последнюю подписку удалять нельзя: экрану нужен хотя бы один
+            // профиль, иначе Connect становится бессмысленным.
+            servers = [ServerProfile()]
+        }
+        if wasActive || !servers.contains(where: { $0.id == activeServerId }) {
+            activeServerId = servers[0].id
+        }
+        persist()
     }
 }

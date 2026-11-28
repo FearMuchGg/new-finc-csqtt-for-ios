@@ -43,6 +43,17 @@ struct Subscription: Codable, Identifiable, Equatable {
     /// would be lost the next time the subscription is pulled.
     var numConnections: Int? = nil
 
+    /// Число подключений, заданное пользователем для КОНКРЕТНОГО сервера
+    /// подписки. Ключ — `remoteKey` (нормализованная ссылка). Хранится на
+    /// подписке, потому что обновление пересоздаёт профили, и значение,
+    /// записанное только в профиль, исчезло бы при первом же refresh.
+    var connOverrides: [String: Int]? = nil
+
+    /// Nil — «Авто»: сервер остаётся со своим значением.
+    func connections(for remoteKey: String) -> Int? {
+        connOverrides?[remoteKey]
+    }
+
     var shortIdentity: String {
         String((deviceID ?? "").prefix(8))
     }

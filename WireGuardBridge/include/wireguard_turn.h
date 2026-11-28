@@ -177,10 +177,11 @@ void wgSetForceLegacyCaptcha(int32_t enabled);
 /// @param enabled 1 = 1s ticks; 0 = the normal 10s cadence
 void wgSetMemstatsFastTicks(int32_t enabled);
 
-/// Settings > Advanced > Logging: inner traffic summary once a minute.
-/// Only the extension runs the minute tick, so there is nothing for the main
-/// app to call. Applying it mid-session costs no reconnect.
-/// @param enabled 1 = the inner traffic line every minute; 0 = off (default)
+/// Turn the once-a-minute inner traffic line on (non-zero) or off in this
+/// process, without a reconnect — every transport. The line says what the
+/// device's own traffic met inside the tunnel (connections asked / answered /
+/// silent, DNS, other UDP), as counts only. Also set at each start from the
+/// config's inner_traffic_log.
 void wgSetInnerTrafficLog(int32_t enabled);
 
 /// Apply the uplink pacer (Settings > Advanced) to a tunnel that is already

@@ -34,11 +34,6 @@ struct VKTurnProxyApp: App {
         // TunnelManager read.
         _ = ServerStore.shared
 
-        // Subscriptions refresh in the background at launch when their last
-        // success is older than six hours; the server menu refreshes sooner on
-        // open. One request per subscription, never on the main thread.
-        Task { await SubscriptionStore.shared.refreshIfStale(maxAge: 6 * 60 * 60) }
-
         // Live Activity buttons (issue #64 stage 2). The intents live in a file
         // compiled into the widget too, so they cannot reference TunnelManager
         // directly; the app installs the sink they forward to. Gated because
@@ -54,11 +49,7 @@ struct VKTurnProxyApp: App {
 
     var body: some Scene {
         WindowGroup {
-            // The cosmetic preferences live in a tiny root view, not here: an
-            // @AppStorage in `App` re-renders the ContentView host, and in this
-            // project re-rendering that host tears down whatever screen is
-            // pushed (build 177 / #65).
-            CSQTTRootView()
+            ContentView()
                 // Capture vkturnproxy://, wdtt:// AND freeturn:// URLs at the
                 // WindowGroup level so cold-launch via URL-tap works regardless
                 // of which page SettingsView is currently on. wdtt:// is
@@ -78,29 +69,5 @@ struct VKTurnProxyApp: App {
                 // attached once here for every screen instead.
                 .background(KeyboardDismisser())
         }
-    }
-}
-
-/// The window root: owns the cosmetic @AppStorage and applies the scheme and
-/// accent. Kept separate so a theme change re-renders THIS view without
-/// rebuilding ContentView and the NavigationView it hosts.
-struct CSQTTRootView: View {
-    @AppStorage(CSQTTTheme.Key.appearance) private var appearance = CSQTTAppearance.system.rawValue
-    @AppStorage(CSQTTTheme.Key.onboardingDone) private var onboardingDone = false
-
-    var body: some View {
-        ContentView()
-            .tint(CSQTTTheme.accent)
-            .preferredColorScheme(CSQTTAppearance(rawValue: appearance)?.colorScheme)
-            .fullScreenCover(
-                isPresented: Binding(
-                    get: { !onboardingDone },
-                    set: { shown in if !shown { onboardingDone = true } }
-                )
-            ) {
-                CSQTTOnboardingView {
-                    onboardingDone = true
-                }
-            }
     }
 }

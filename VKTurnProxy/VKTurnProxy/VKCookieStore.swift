@@ -17,37 +17,38 @@ import Security
 /// VKAuth on/off is a separate UserDefaults flag ("VKAuth"); disabling it does
 /// NOT delete the cookie — only `delete()` (the Settings button / sign-out) does.
 enum VKCookieStore {
-    /// The suffix every shared keychain group ends with. The team prefix in
-    /// front of it is whatever the signing profile grants — NOT a constant in
-    /// source: `DEVELOPMENT_TEAM` and the entitlements can drift apart (they
-    /// did: the entitlements named TD7NS5K83C while the project signed as
-    /// CDMQ33VFQC), and a re-signed IPA carries its own team as well. Naming a
-    /// group this binary is not entitled to makes every SecItem call fail with
-    /// errSecMissingEntitlement (-34018).
-    private static let sharedSuffix = ".com.vkturnproxy.shared"
+    /// Shared keychain access group. MUST match the `keychain-access-groups`
+    /// entitlement (`$(AppIdentifierPrefix)com.vkturnproxy.shared`) in BOTH
+    /// VKTurnProxy.entitlements and PacketTunnel.entitlements. There,
+    /// `$(AppIdentifierPrefix)` expands at build time to the team id + "." —
+    /// i.e. "CDMQ33VFQC." (DEVELOPMENT_TEAM in project.yml) — so the
+    /// fully-qualified group below must stay in sync if the team ever changes.
+    private static let canonicalAccessGroup = "CDMQ33VFQC.com.vkturnproxy.shared"
 
-    /// The group to scope the item to, or **nil for this process's default
-    /// group** — resolved once from the entitlements the build was actually
+    /// The group to scope the item to, or **nil to use this process's default
+    /// group** — resolved once, from the entitlements the build was actually
     /// signed with.
     ///
-    /// Preferring the group the signature GRANTS over a hardcoded one keeps
-    /// VKAuth working on every signature: our own profile, a re-signer's
-    /// (`4FN8R4RQZT.*` …), and one whose team differs from `project.yml`.
-    /// When no shared group is granted, the item goes to the process default
-    /// instead; a re-signer stamps identical entitlements onto the app and the
-    /// appex, so both resolve the same default (all VKAuth needs).
+    /// Naming a group we are not entitled to makes every SecItem call fail with
+    /// `errSecMissingEntitlement` (-34018), and that is precisely what happens
+    /// on a third-party re-signed IPA: the signer replaces our
+    /// `keychain-access-groups` with its own (`4FN8R4RQZT.*`, …), so VKAuth
+    /// could never store or read the cookie there. Omitting the attribute puts
+    /// the item in the process default instead — and because such a re-signer
+    /// stamps BYTE-IDENTICAL entitlements onto the app and the appex (verified
+    /// 2026-07-25), both processes resolve the same default and can still share
+    /// it, which is all VKAuth needs.
+    ///
+    /// A correctly signed build is unaffected: it IS entitled, so it keeps
+    /// naming the group explicitly, exactly as before. If the entitlements
+    /// cannot be read at all we also keep today's behaviour rather than guess.
     private static let accessGroup: String? = {
         let e = AppEntitlements.current
-        guard e.error == nil else {
-            // Unreadable signature: do not guess a group we may not own.
-            return nil
-        }
-        if let group = e.keychainAccessGroups.first(where: { $0.hasSuffix(sharedSuffix) }) {
-            return group
-        }
+        if e.error != nil { return canonicalAccessGroup }
+        if e.keychainAccessGroups.contains(canonicalAccessGroup) { return canonicalAccessGroup }
         SharedLogger.logDiagnostic(
-            "no \(sharedSuffix) keychain group in this build's entitlements "
-          + "(granted: \(e.keychainAccessGroups.joined(separator: ", "))) — "
+            "keychain group \(canonicalAccessGroup) is not entitled to this build "
+          + "(entitled: \(e.keychainAccessGroups.joined(separator: ", "))) — "
           + "storing the VK cookie in the process default group instead.",
             category: "Keychain")
         return nil

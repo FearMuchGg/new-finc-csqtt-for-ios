@@ -30,77 +30,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// A mirror of the stats JSON in the shared App Group.
-    ///
-    /// The main app asks for these over providerMessage, but a third-party
-    /// re-signed IPA is refused that channel and every counter then stays at
-    /// zero while the tunnel is genuinely up. Writing the same JSON into the
-    /// shared container gives the app a second source that does not depend on
-    /// IPC; TunnelManager reads it when the channel is down.
-    private var statsMirrorTimer: DispatchSourceTimer?
-    private static let statsMirrorKey = "csqtt.stats.snapshot"
-    private static let statsMirrorAtKey = "csqtt.stats.snapshot.at"
-
-    private func startStatsMirror(_ backend: TunnelBackend) {
-        statsMirrorTimer?.cancel()
-        // A global queue, not `.main`: the extension's main run loop is also
-        // serving the Go bridge and the provider callbacks, and a utility timer
-        // here must not depend on it being idle. The reference implementation
-        // uses the same queue for the same reason.
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
-        timer.setEventHandler { [weak self] in
-            guard let self, !self.stopRequested else { return }
-            // Bound to the backend this mirror was started for: a stop (or a
-            // newer start) may have taken it out from under the timer, and a
-            // stopped handle answers "" — never a measurement.
-            guard let live = self.backend, live == backend else { return }
-            // "{}" is what the Go side answers a handle it no longer knows —
-            // not a measurement. Writing it would overwrite a good snapshot
-            // with an undecodable one and blank the app's counters.
-            guard let json = live.stats(), !json.isEmpty, json != "{}" else { return }
-            let now = Date().timeIntervalSince1970
-            // Write the file into EVERY granted container: the app and the
-            // extension can be signed into different sets, and one known
-            // intersection is what the fallback needs.
-            for url in SharedChannel.allContainerURLs {
-                StatsMirror.write(json: json, into: url)
-            }
-            // ALWAYS mirror into the keychain as well: a re-signed build can
-            // hand the app and the extension DIFFERENT App Group containers
-            // (the exported log proves it — the app's file holds its own lines
-            // and none of the extension's), while the keychain group is the one
-            // channel both signatures share.
-            let payload = "\(now)\n\(json)"
-            SharedKeychain.write(Data(payload.utf8), account: "stats")
-            // The one channel that needs no entitlement at all: the app reads
-            // it from the system os_log store when App Groups differ and the
-            // keychain is refused (-34018).
-            os_log("CSQTT_STATS %{public}s",
-                   log: OSLog(subsystem: "com.vkturnproxy.tunnel", category: "StatsMirror"),
-                   json)
-        }
-        timer.resume()
-        statsMirrorTimer = timer
-        logMsg("stats mirror: started (container=\(AppGroup.containerURL?.lastPathComponent ?? "nil"))")
-    }
-
-    private func stopStatsMirror() {
-        statsMirrorTimer?.cancel()
-        statsMirrorTimer = nil
-        // Drop the snapshot so a session that ended can never be read as the
-        // current one; the reader also checks the age, but a deleted file is
-        // unambiguous.
-        StatsMirror.clear(from: AppGroup.containerURL)
-        DirectMirror.clear(from: AppGroup.containerURL)
-        for url in SharedChannel.allContainerURLs {
-            StatsMirror.clear(from: url)
-            DirectMirror.clear(from: url)
-        }
-        SharedKeychain.remove(account: "stats")
-        SharedKeychain.remove(account: "direct")
-    }
-
     /// Clears the backend only if it is still the one the caller owns: a
     /// failure branch of a start that runs after stopTunnel already cleared
     /// it (the bridge's -7, a bootstrap wait woken by the stop) must not clear
@@ -297,7 +226,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // machinery still carries TURN IP, so current builds behave the same
     // whether serverAddress matches or not. After Step 4, excludedRoutes
     // is ignored and serverAddress becomes the only mechanism.
-    private static var sharedDefaultsSuiteName: String { AppEntitlements.sharedGroup }
+    private static let sharedDefaultsSuiteName = "group.com.vkturnproxy.app"
     private static let turnServerIPKey = "lastTurnServerIP"
 
     private func persistTurnServerIP(_ ip: String) {
@@ -418,7 +347,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         logMsg(stopped ? "\(stage): the tunnel was stopped during the start — tearing down whatever stopTunnel has not yet" : line)
         stopAuthErrorWatchdog()
         stopPathMonitoring()
-        stopStatsMirror()
         backend.turnOff()
         clearBackend(backend)
         completionHandler(stopped ? Self.stoppedDuringStartError() : error)
@@ -461,25 +389,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             logMsg("ERROR: no provider configuration")
             completionHandler(VPNError.noConfiguration)
             return
-        }
-
-        // The APP's App Group, sent on every connect. On a re-signed build the
-        // extension's grant can differ, and a mirror written into its own
-        // container never reaches the app — the exported log shows exactly
-        // that. Writing into the app's group as well is what makes the
-        // stats/log/direct mirrors visible without IPC.
-        if let group = config["app_group"] as? String, !group.isEmpty {
-            SharedChannel.appGroupOverride = group
-            SharedLogger.shared.adoptSharedGroup(group)
-            // Re-point Go's file too: it was configured above against the
-            // extension's own container, and the app reads the APP's one.
-            if let path = SharedLogger.shared.logFilePath {
-                path.withCString { ptr in
-                    wgSetLogFilePath(UnsafeMutablePointer(mutating: ptr))
-                }
-                logMsg("Go log file path re-pointed: \(path)")
-            }
-            logMsg("shared channel: app group override = \(group)")
         }
 
         guard let wgConfig = config["wg_config"] as? String,
@@ -800,11 +709,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     if isCSQTT {
                         self.startCsqttWatchdog(backend)
                     }
-                    // From here the counters exist and keep changing, so the
-                    // mirror starts with them — before the completion, so the
-                    // app's first post-connect poll already has a fallback if
-                    // its channel is refused. Same placement as the reference.
-                    self.startStatsMirror(backend)
                     completionHandler(nil)
 
                     // Hand the machine the mode the tunnel actually came up in.
@@ -876,8 +780,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             wgSetMemstatsFastTicks(on ? 1 : 0)
             completionHandler?("ok".data(using: .utf8))
         } else if msg.hasPrefix("set_inner_traffic:") {
+            // Settings › Advanced › Logging, applied to the RUNNING tunnel as the
+            // switch above is: the once-a-minute line of what the device's own
+            // traffic meets inside the tunnel. Process-global in Go, every
+            // transport; proxyConfig carries the same value for the next start.
             let on = msg.hasSuffix("1")
-            logMsg("handleAppMessage: inner traffic summary = \(on)")
+            logMsg("handleAppMessage: inner traffic line = \(on)")
             wgSetInnerTrafficLog(on ? 1 : 0)
             completionHandler?("ok".data(using: .utf8))
         } else if msg.hasPrefix("set_direct:") {
@@ -993,7 +901,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         stopPathMonitoring()
         stopAuthErrorWatchdog()
         stopCsqttWatchdog()
-        stopStatsMirror()
 
         // Safety net: ensure completionHandler is called exactly once
         // within 3 seconds even if wgTurnOff hangs. Without this, iOS
@@ -1578,25 +1485,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 + "\(directSync.applied ? "DIRECT" : "tunnelled"). The app is told the ROUTES.")
         }
         let applied = directSync.applied
-        // Park the APPLIED state for the app. On a re-signed build the reply
-        // over providerMessage never arrives, and without this the app treats
-        // an OFF switch as "possibly leaking" and reconnects the tunnel —
-        // exactly what the user saw. Never the requested value: `applied` is
-        // only moved by a successful apply.
-        for url in SharedChannel.allContainerURLs {
-            DirectMirror.write(direct: applied, into: url)
-        }
-        writeDirectKeychain(applied)
         let waiters = directWaiters
         directWaiters.removeAll()
         for waiter in waiters { waiter(applied) }
-    }
-
-    /// The keychain half of the DIRECT confirmation: same stamp + applied
-    /// state, for a build whose App Group differs between the two processes.
-    private func writeDirectKeychain(_ direct: Bool) {
-        let payload = "\(Date().timeIntervalSince1970)\n\(direct ? 1 : 0)"
-        SharedKeychain.write(Data(payload.utf8), account: "direct")
     }
 
     /// Called once, from the successful first `setTunnelNetworkSettings`, with
@@ -1604,10 +1495,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func directBecameReady(initial: Bool) {
         directSync = DirectRouteSync(applied: initial)
         directReady = true
-        for url in SharedChannel.allContainerURLs {
-            DirectMirror.write(direct: initial, into: url)
-        }
-        writeDirectKeychain(initial)
         logMsg("direct: the tunnel came up \(initial ? "DIRECT" : "tunnelled") "
             + "in its FIRST settings — no second apply needed")
         if let pending = directPendingBeforeReady {

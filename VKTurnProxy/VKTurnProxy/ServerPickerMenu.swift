@@ -2,14 +2,15 @@
 //  ServerPickerMenu.swift
 //  CSQTT iOS
 //
-//  The server picker on the main screen: a glass capsule naming the active
-//  server, opening a menu of every profile — grouped by subscription and by
-//  hand — with refresh and management actions.
+//  Выпадающее меню выбора сервера на главном экране. Подпись — та же строка,
+//  которую даёт SessionServer (имя сервера, с которым РАБОТАЕТ туннель, а не
+//  просто выбранного), плюс шеврон: нажатие открывает список.
 //
-//  Choosing another server while the tunnel is up goes through
-//  switchAndReconnect, the same path the Live Activity uses: the session is
-//  rebuilt on the new profile instead of the UI silently pointing at a server
-//  the running tunnel is not using.
+//  Внутри — ручные серверы отдельной секцией и по секции на каждую подписку,
+//  затем обновление подписок и переход к управлению ими. Выбор другого
+//  сервера при поднятом туннеле идёт через switchAndReconnect — тот же путь,
+//  которым пользуется Live Activity, чтобы UI не указывал на сервер, с
+//  которым сессия не работает.
 //
 
 import SwiftUI
@@ -18,10 +19,15 @@ struct ServerPickerMenu: View {
     @ObservedObject var tunnel: TunnelManager
     @ObservedObject private var store = ServerStore.shared
     @ObservedObject private var subscriptions = SubscriptionStore.shared
+
+    /// Строка, которую показывал главный экран до появления меню.
+    let caption: String
+
     @State private var showSubscriptions = false
 
-    init(tunnel: TunnelManager) {
+    init(tunnel: TunnelManager, caption: String) {
         self.tunnel = tunnel
+        self.caption = caption
     }
 
     var body: some View {
@@ -30,13 +36,7 @@ struct ServerPickerMenu: View {
             if !manual.isEmpty {
                 Section {
                     ForEach(manual) { server in
-                        Button {
-                            pick(server.id)
-                        } label: {
-                            Label(server.serverName,
-                                  systemImage: server.id == store.activeServerId
-                                      ? "checkmark.circle.fill" : "circle")
-                        }
+                        row(server)
                     }
                 } header: {
                     Text("Manual")
@@ -48,13 +48,7 @@ struct ServerPickerMenu: View {
                 if !list.isEmpty {
                     Section {
                         ForEach(list) { server in
-                            Button {
-                                pick(server.id)
-                            } label: {
-                                Label(server.serverName,
-                                      systemImage: server.id == store.activeServerId
-                                          ? "checkmark.circle.fill" : "circle")
-                            }
+                            row(server)
                         }
                     } header: {
                         Text(sub.name)
@@ -80,20 +74,16 @@ struct ServerPickerMenu: View {
                 }
             }
         } label: {
-            HStack(spacing: 6) {
-                Text(store.activeServer.serverName)
+            HStack(spacing: 4) {
+                Text(caption)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
             }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            // iOS 26: the system's own Liquid Glass capsule, with its touch
-            // response; older releases keep the frosted capsule.
-            .csqttCapsuleGlass(interactive: true)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
         }
         .sheet(isPresented: $showSubscriptions) {
             NavigationView {
@@ -101,15 +91,25 @@ struct ServerPickerMenu: View {
             }
         }
         .onAppear {
-            // A menu opened after a while is the cheapest moment to pick up a
-            // server the provider added; throttled inside the store.
+            // Меню, открытое спустя время, — самый дешёвый момент подхватить
+            // сервер, который провайдер успел добавить. Троттлинг внутри стора.
             Task { await subscriptions.refreshIfStale() }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ server: ServerProfile) -> some View {
+        Button {
+            pick(server.id)
+        } label: {
+            Label(server.serverName,
+                  systemImage: server.id == store.activeServerId
+                      ? "checkmark.circle.fill" : "circle")
         }
     }
 
     private func pick(_ id: UUID) {
         guard id != store.activeServerId else { return }
-        CSQTTHaptic.selection()
         store.activate(id)
         if tunnel.status == .connected {
             Task { await tunnel.switchAndReconnect(to: id, because: .userPickedServer) }

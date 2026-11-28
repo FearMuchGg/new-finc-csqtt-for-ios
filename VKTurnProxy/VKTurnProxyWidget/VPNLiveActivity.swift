@@ -28,13 +28,10 @@
 //     asks for a width unrelated to the string it shows, so it MUST be given an
 //     explicit `.frame` — unbounded it took ~82% of the screen and hid the status
 //     bar entirely (build 205; fixed in 207). See compactTrailing for the numbers.
-//  b. The island's expanded .bottom region has a fixed height and silently CLIPS
-//     anything past it — a cancel/paging row stacked under the server list
+//  b. The island's expanded .bottom region fits THREE buttons and silently CLIPS
+//     anything after them — a cancel/paging row stacked under the server list
 //     simply vanished, leaving no way out of the picker. Chrome therefore lives
-//     in .leading/.trailing, which are separate regions. The rows themselves are
-//     compact (~25 pt: 12 pt text, 5 pt padding) in build 498 so that THREE fit
-//     completely; at the earlier 9 pt padding the third row crossed the lower
-//     edge and its bottom half was cut off.
+//     in .leading/.trailing, which are separate regions.
 //  c. An expired picker renders as the NORMAL layout. staleDate is the picker's
 //     deadline (see LiveActivityController): the app is asleep and cannot close
 //     the menu itself, so this is the only thing that gets the user out without
@@ -43,81 +40,6 @@
 import ActivityKit
 import SwiftUI
 import WidgetKit
-
-/// The compact-leading pill: a tiny brand capsule instead of a bare dot.
-///
-/// Sized 28 × 22 on purpose — Apple asks compact content to fit a 28 pt circle
-/// when the island renders with reduced width (landscape, iPhone Duo, or two
-/// simultaneous Live Activities), and a larger capsule would simply be clipped
-/// by the region. Colour carries the state: the tunnel's own tint while the data
-/// is live, grey once it is stale — a stale activity must not claim a live
-/// tunnel (rule (c) in the file header).
-private struct IslandBrandPill: View {
-    /// ISO-3166 alpha-2 of the SERVER's country, resolved by the app.
-    let countryCode: String?
-    /// Fallback when the country is unknown: the server's first letter.
-    let serverName: String
-    let color: Color
-    let stale: Bool
-    /// DIRECT routing. Only the RIM changes colour — the flag always stays the
-    /// flag, because it describes the SERVER, not where traffic exits.
-    let direct: Bool
-
-    private var tint: Color {
-        if stale { return .gray }
-        return direct ? .yellow : color
-    }
-
-    /// The country flag as a pair of Regional Indicator scalars — the system
-    /// renders it as the real flag, no assets needed.
-    private var flag: String? {
-        guard let code = countryCode?.uppercased(),
-              code.count == 2,
-              code.allSatisfy({ $0.isLetter }) else { return nil }
-        let base: UInt32 = 0x1F1E6
-        var scalars = String.UnicodeScalarView()
-        for scalar in code.unicodeScalars {
-            guard let regional = UnicodeScalar(base + scalar.value - 65) else { return nil }
-            scalars.append(regional)
-        }
-        return String(scalars)
-    }
-
-    private var initial: String {
-        let letter = serverName.trimmingCharacters(in: .whitespacesAndNewlines).first
-        return letter.map { String($0).uppercased() } ?? "•"
-    }
-
-    var body: some View {
-        Group {
-            if let flag {
-                Text(flag).font(.system(size: 15))
-            } else {
-                Text(initial).font(.system(size: 12, weight: .heavy))
-            }
-        }
-        .foregroundStyle(tint)
-        .frame(width: 28, height: 22)
-        .background {
-            Capsule(style: .continuous)
-                .fill(Color.white.opacity(stale ? 0.03 : 0.06))
-        }
-        .overlay {
-            // The RIM is the only thing that changes with the mode — green for
-            // the tunnel, yellow for DIRECT, grey once the data is stale.
-            Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(stale ? 0.40 : 0.95), lineWidth: 1.6)
-        }
-        .accessibilityLabel(accessibilityText)
-    }
-
-    private var accessibilityText: String {
-        var parts = [countryCode ?? serverName]
-        parts.append(stale ? "last known" : "tunnel status")
-        if direct { parts.append("direct routing") }
-        return parts.joined(separator: ", ")
-    }
-}
 
 struct VPNLiveActivity: Widget {
     var body: some WidgetConfiguration {
@@ -132,13 +54,9 @@ struct VPNLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     if picking(context), #available(iOS 17.0, *) {
                         Button(intent: ExitPickerIntent()) {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .frame(width: 26, height: 26)
-                                .background(Circle().fill(.ultraThinMaterial))
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            Image(systemName: "xmark").font(.caption2)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
                     } else {
                     Label {
                         // SHORT form only: this region is ~1/3 of the island's
@@ -159,11 +77,7 @@ struct VPNLiveActivity: Widget {
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     } icon: {
-                        // A couple of points to the right: the leading region
-                        // clips its left edge, and the dot's outer ring was
-                        // being shaved by it.
-                        statusDot(context, size: 11)
-                            .offset(x: 3)
+                        shield(context)
                     }
                     .foregroundStyle(context.isStale ? .secondary : .primary)
                     }
@@ -173,14 +87,9 @@ struct VPNLiveActivity: Widget {
                         if context.state.pageCount > 1, #available(iOS 17.0, *) {
                             Button(intent: NextPageIntent()) {
                                 Text("\(context.state.page + 1)/\(context.state.pageCount) ›")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
-                                    .overlay(Capsule(style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                                    .font(.caption2)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.bordered)
                         }
                     } else {
                         clock(context)
@@ -192,10 +101,7 @@ struct VPNLiveActivity: Widget {
                     if picking(context) {
                         if #available(iOS 17.0, *) {
                             // Nothing else may go in here — see rule (b) above.
-                            // Spacing 3 keeps three ~25 pt rows inside the
-                            // region; the rows themselves are compacted in
-                            // serverButton.
-                            VStack(spacing: 3) {
+                            VStack(spacing: 4) {
                                 ForEach(context.state.choices) { c in
                                     serverButton(c, busy: context.state.busyServerId == c.id)
                                 }
@@ -223,19 +129,7 @@ struct VPNLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                // A brand capsule rather than a bare dot — the leading pill from
-                // the reference, in this app's own colours. It is 28 × 22, i.e.
-                // exactly the 28 pt circle Apple's reduced-width guidance asks
-                // compact content to fit into (ActivityKit › Displaying live
-                // data › Support presentations with reduced width), so the same
-                // view survives landscape, iPhone Duo and a second Live
-                // Activity instead of being clipped by the region.
-                IslandBrandPill(countryCode: context.state.countryCode,
-                                serverName: context.state.serverName,
-                                color: dotColor(context),
-                                stale: context.isStale,
-                                direct: isDirect(context))
-                    .offset(x: -1)
+                shield(context)
             } compactTrailing: {
                 // 🚨 The `.frame` is load-bearing — never drop it. A live text
                 // (`style: .timer`, and `Text(timerInterval:)` too) asks for a
@@ -285,13 +179,11 @@ struct VPNLiveActivity: Widget {
                         .foregroundStyle(.secondary)
                 }
             } minimal: {
-                // One dot, as the main screen uses. It no longer identifies the
-                // app by shape — the activity's own header and the Lock Screen
-                // card do — but it keeps the colour language consistent. 12 pt:
-                // the minimal pill is the one place a dot can afford to read.
-                statusDot(context, size: 12, glow: false, ring: false)
+                // Several activities collapse to this single glyph, so it has to
+                // identify the app on its own — a bare dot could be anyone's.
+                shield(context)
             }
-            .keylineTint(context.state.direct == true ? .orange : tint(context))
+            .keylineTint(tint(context))
         }
     }
 
@@ -305,59 +197,43 @@ struct VPNLiveActivity: Widget {
     @available(iOS 17.0, *)
     @ViewBuilder
     private func controls(_ context: ActivityViewContext<VPNActivityAttributes>) -> some View {
-        // Variant F: three labelled capsules. The WORD states the action, the
-        // COLOUR states the mode, the icon is a reminder — nobody has to guess
-        // what a bare glyph means. Still exactly THREE controls, because the
-        // island's bottom region clips anything past that (rule b).
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Button(intent: DisconnectIntent()) {
-                controlCapsule("Disconnect", icon: "power",
-                               tint: .red, active: false)
+                Label(context.state.status == .disconnecting ? "Disconnecting…" : "Disconnect",
+                      systemImage: "power")
+                    .font(.caption)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .tint(.red)
+            // Already on its way down — a second tap has nothing to add.
             .disabled(context.state.status == .disconnecting)
 
-            Button(intent: SetDirectIntent(direct: !isDirect(context))) {
-                controlCapsule("Direct", icon: "arrow.triangle.branch",
-                               tint: isDirect(context) ? .yellow : .orange,
-                               active: isDirect(context))
-            }
-            .buttonStyle(.plain)
-            .disabled(context.state.status != .connected)
-
             Button(intent: EnterPickerIntent()) {
-                controlCapsule("Server", icon: "arrow.triangle.2.circlepath",
-                               tint: .gray, active: false)
+                Label("Switch", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption)
             }
-            .buttonStyle(.plain)
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-    }
+            .buttonStyle(.bordered)
 
-    /// One action as a capsule of tinted material: icon and word share the
-    /// action's colour. 10 pt text with a 0.8 floor keeps three of these inside
-    /// the island's width even with the longest Russian label.
-    private func controlCapsule(_ title: LocalizedStringKey,
-                                icon: String,
-                                tint: Color,
-                                active: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .bold))
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background {
-            Capsule(style: .continuous).fill(tint.opacity(active ? 0.30 : 0.16))
-        }
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(active ? 0.95 : 0.55), lineWidth: 0.8)
+            // 🚨 THE THIRD AND LAST BUTTON. Rule (b) in this file's header: the
+            // island's expanded .bottom region fits THREE and silently CLIPS
+            // anything after. A fourth would not fail to build, it would simply
+            // not be there.
+            //
+            // The label says what the TAP DOES, like its neighbours — so it reads
+            // "DIRECT" while tunnelled and "Via VPN" while bypassed. The tint
+            // carries the state as well, because a user who leaves this on has
+            // turned the kill switch off.
+            Button(intent: SetDirectIntent(direct: !isDirect(context))) {
+                Label(isDirect(context) ? "Via VPN" : "DIRECT",
+                      systemImage: "arrow.triangle.branch")
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .tint(isDirect(context) ? .orange : nil)
+            // Mid-teardown the routing change would be pointless: the profile is
+            // rebuilt on the next connect and puts the kill switch back.
+            .disabled(context.state.status != .connected)
         }
     }
 
@@ -371,32 +247,17 @@ struct VPNLiveActivity: Widget {
     @available(iOS 17.0, *)
     private func serverButton(_ choice: ServerChoice, busy: Bool) -> some View {
         Button(intent: SelectServerIntent(serverId: choice.id)) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(busy ? Color.green : Color.secondary.opacity(0.45))
-                    .frame(width: 6, height: 6)
+            HStack(spacing: 4) {
+                if busy { Image(systemName: "circle.dotted").font(.caption2) }
                 Text(choice.name)
-                    // 12 pt + 5 pt of padding is ~25 pt per row, so THREE rows
-                    // fit the island's expanded .bottom with room to spare
-                    // (build 498). At the previous 9 pt padding and .caption the
-                    // third row crossed the region's lower edge and its bottom
-                    // half was cut — the "половина кнопки не видна" report.
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer(minLength: 0)
-                Image(systemName: busy ? "hourglass" : "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
-            .overlay(Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.bordered)
+        .tint(busy ? .green : nil)
     }
 
     /// The picker, Lock Screen edition. Roomier than the island, so the chrome
@@ -410,25 +271,16 @@ struct VPNLiveActivity: Widget {
                 if #available(iOS 17.0, *) {
                     HStack(spacing: 6) {
                         Button(intent: ExitPickerIntent()) {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .frame(width: 26, height: 26)
-                                .background(Circle().fill(.ultraThinMaterial))
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            Image(systemName: "xmark").font(.caption2)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
                         if context.state.pageCount > 1 {
                             Button(intent: NextPageIntent()) {
                                 Label("More (\(context.state.page + 1)/\(context.state.pageCount))",
                                       systemImage: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
-                                    .overlay(Capsule(style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                                    .font(.caption2)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -449,7 +301,8 @@ struct VPNLiveActivity: Widget {
     private func lockScreen(_ context: ActivityViewContext<VPNActivityAttributes>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 12) {
-            statusDot(context, size: 15)
+            shield(context)
+                .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
                 Text(statusText(context))
                     .font(.headline)
@@ -499,64 +352,12 @@ struct VPNLiveActivity: Widget {
 
     // MARK: - Pieces
 
-    /// Status indicator: a dot, the same language as the app's main screen.
-    /// Grey whenever the content is stale — at that point the colour would be
-    /// a claim we can't back. A small orange dot marks DIRECT.
-    ///
-    /// `glow` and `ring` are OFF in the compact island on purpose: the pill is
-    /// measured against the status bar, and a soft shadow there reads as a
-    /// smudge over the signal/battery glyphs. The ring is also what made the
-    /// dot look clipped in the expanded region — it was drawn outside the
-    /// view's frame. `side` now reserves the ring's diameter, so nothing is
-    /// cut off when connecting.
-    private func statusDot(_ context: ActivityViewContext<VPNActivityAttributes>,
-                           size: CGFloat = 12,
-                           glow: Bool = true,
-                           ring: Bool = true) -> some View {
-        let color = dotColor(context)
-        let showRing = ring && context.state.status == .connecting && !context.isStale
-        let ringSize = size * 1.9
-        let side = showRing ? ringSize : size
-        return ZStack {
-            if showRing {
-                Circle()
-                    .strokeBorder(color.opacity(0.35), lineWidth: 2)
-                    .frame(width: ringSize, height: ringSize)
-            }
-            Circle()
-                .fill(RadialGradient(colors: [color, color.opacity(0.7)],
-                                     center: .center,
-                                     startRadius: 0,
-                                     endRadius: size))
-                .frame(width: size, height: size)
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6))
-                .shadow(color: glow ? color.opacity(0.55) : .clear,
-                        radius: glow ? size * 0.38 : 0)
-                .overlay(alignment: .bottomTrailing) {
-                    if context.state.direct == true {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: max(4, size * 0.55), height: max(4, size * 0.55))
-                            .overlay(Circle().strokeBorder(Color.black.opacity(0.25), lineWidth: 0.5))
-                            .offset(x: size * 0.15, y: size * 0.15)
-                    }
-                }
-        }
-        .frame(width: side, height: side)
-        // A shadow is drawn OUTSIDE the view's bounds, so in the expanded
-        // leading region its soft edge was reaching the island's rounded
-        // corner. The padding reserves that edge inside the dot's own slot;
-        // the compact island skips it (no glow there anyway).
-        .padding(glow ? 3 : 0)
-    }
-
-    private func dotColor(_ context: ActivityViewContext<VPNActivityAttributes>) -> Color {
-        guard !context.isStale else { return .gray }
-        switch context.state.status {
-        case .connected: return .green
-        case .connecting, .disconnecting: return .orange
-        case .disconnected: return .gray
-        }
+    /// Status glyph. Grey whenever the content is stale — at that point the
+    /// colour would be a claim we can't back.
+    private func shield(_ context: ActivityViewContext<VPNActivityAttributes>) -> some View {
+        Image(systemName: symbol(context.state.status))
+            .foregroundStyle(tint(context))
+            .symbolRenderingMode(.hierarchical)
     }
 
     /// The session clock, or a dash. Withheld while connecting (there is no

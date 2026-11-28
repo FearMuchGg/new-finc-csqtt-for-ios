@@ -2566,7 +2566,7 @@ class TunnelManager: ObservableObject {
     ///
     /// Расширение раз в две секунды пишет JSON в общий контейнер и в keychain.
     /// Формат keychain: "метка времени\n{json}", файл — просто JSON.
-    private func readMirroredStats() -> TunnelStats? {
+    private func readMirroredStats(includeOSLog: Bool = false) -> TunnelStats? {
         for url in SharedChannel.allContainerURLs {
             if let json = StatsMirror.read(from: url),
                let data = json.data(using: .utf8),
@@ -2583,17 +2583,49 @@ class TunnelManager: ObservableObject {
                 return stats
             }
         }
+        // Третий канал — os_log. Он не требует ни App Group, ни keychain:
+        // расширение пишет строку "CSQTT_STATS <json>" в свою подсистему,
+        // а приложение читает её из системного хранилища. Чтение дороже
+        // файла, поэтому только когда канал IPC уже молчит.
+        if includeOSLog {
+            let text = OSLogReader.readOwnLogs(maxAge: 300)
+            if let r = text.range(of: "CSQTT_STATS ", options: .backwards) {
+                let line = text[r.upperBound...].prefix { $0 != "\n" }
+                if let d = line.data(using: .utf8),
+                   let stats = try? JSONDecoder().decode(TunnelStats.self, from: d) {
+                    return stats
+                }
+            }
+        }
         return nil
     }
 
     private func fetchStats() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         guard let msg = "get_stats".data(using: .utf8) else { return }
-        // Если канал уже признан закрытым, счётчики берём из зеркала:
-        // это единственный способ показать живые цифры без providerMessage.
-        if live.statsChannelDown, let mirrored = readMirroredStats() {
+
+        // Зеркало — запасной источник. Пробуем ДО отправки, потому что
+        // ответ на providerMessage может не прийти вовсе: расширение
+        // пишет то же JSON в контейнер, в keychain и в os_log, и хотя бы
+        // один из этих каналов обычно жив. Раньше зеркало читалось лишь
+        // при уже взведённом «канал недоступен», а этот флаг скрывает
+        // счётчики в UI — то есть данные приходили, но не показывались.
+        let mirrored = readMirroredStats(includeOSLog: live.statsChannelDown)
+        if let mirrored {
             live.stats = mirrored
             live.statsReceivedOnce = true
+            live.statsChannelDown = false
+            missedStatsPolls = 0
+            statsChannelLoggedReason = nil
+            let now = Date()
+            let dt = now.timeIntervalSince(prevTime)
+            if dt > 0, prevTx > 0 {
+                live.txRate = Double(mirrored.txBytes - prevTx) / dt
+                live.rxRate = Double(mirrored.rxBytes - prevRx) / dt
+            }
+            prevTx = mirrored.txBytes
+            prevRx = mirrored.rxBytes
+            prevTime = now
         }
         // Watchdog: sendProviderMessage can fail two ways — it throws (caught
         // below), or it is accepted and the reply never arrives. On a
@@ -2612,7 +2644,7 @@ class TunnelManager: ObservableObject {
         // tree inside a NavigationView, which in this app has a history of
         // popping whatever screen is pushed. The user-visible blanks do not
         // wait for this: they are gated on statsReceivedOnce and appear at once.
-        if status == .connected {
+        if status == .connected, mirrored == nil {
             missedStatsPolls += 1
             if missedStatsPolls >= 5 {
                 noteStatsChannelDown("no reply to \(missedStatsPolls) consecutive polls")

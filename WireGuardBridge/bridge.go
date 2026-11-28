@@ -371,6 +371,14 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 	if dir := logDir(); dir != "" {
 		credCachePath = filepath.Join(dir, "creds-pool.json")
 	}
+	// Строка о состоянии кеша: пустой путь означает «контейнер App Group
+	// недоступен», и тогда каждый коннект заново получает TURN-учётки.
+	// Без этой строки такая потеря читается как «VPN стал медленнее».
+	if credCachePath != "" {
+		log.Printf("wgStartVKBootstrap: cred cache = %s", credCachePath)
+	} else {
+		log.Printf("wgStartVKBootstrap: cred cache DISABLED — no App Group container; every connect will mint fresh TURN credentials")
+	}
 
 	if pcfg.UseWrapS {
 		pcfg.UseWrap = false // SRTP-WRAP-S and SRTP-WRAP are mutually exclusive

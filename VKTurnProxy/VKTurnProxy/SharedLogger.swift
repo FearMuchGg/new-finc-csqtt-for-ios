@@ -1,4 +1,4 @@
-import Foundation
+﻿import Foundation
 import os.log
 
 /// Shared file logger for VPN logs.
@@ -7,7 +7,7 @@ import os.log
 class SharedLogger {
     static let shared = SharedLogger()
 
-    private let fileURL: URL?
+    private var fileURL: URL?
     private let queue = DispatchQueue(label: "com.vkturnproxy.logger", qos: .utility)
     // Per-file rotation threshold. When current vpn.log exceeds this size,
     // it's renamed to vpn.log.1 (atomic move; previous .1 is discarded) and
@@ -23,14 +23,28 @@ class SharedLogger {
     private let maxFileSize = 20 * 1024 * 1024 // 20 MB
     private let dateFormatter: DateFormatter
 
+    /// Keychain mirror used when there is no App Group container: the last
+    /// ~3.5 KB of the log, so the Logs screen still has something to show on
+    /// a re-signed build. Written at most twice a second, batched.
+    private var keychainPending: [String] = []
+    private var keychainLastFlush = Date.distantPast
+    private static let keychainLogLimit = 3500
+
+    /// One key per process, so the app's lines do not overwrite the
+    /// extension's in the single keychain item the channel carries.
+    private static var keychainAccount: String {
+        Bundle.main.bundlePath.hasSuffix(".appex") ? "log.tunnel" : "log.app"
+    }
+
     private init() {
         dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
 
-        if let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.com.vkturnproxy.app"
-        ) {
+        // One resolver for every container consumer: AppGroup picks from the
+        // granted groups with the same fallback the mirrors use, so the log
+        // file and the mirrors cannot land in different containers.
+        if let container = AppGroup.containerURL {
             fileURL = container.appendingPathComponent("vpn.log")
         } else {
             fileURL = nil
@@ -43,11 +57,21 @@ class SharedLogger {
         }
     }
 
+    /// Re-point the file at the APP's container, passed by the app through
+    /// `providerConfiguration`. Called once at extension start, before the
+    /// session writes anything: on a re-signed build the extension's own grant
+    /// may differ, and its file would otherwise be invisible to the app.
+    func adoptSharedGroup(_ identifier: String) {
+        guard let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: identifier) else { return }
+        fileURL = container.appendingPathComponent("vpn.log")
+    }
+
     /// Emit the App-Group diagnosis to this process's os_log subsystem.
     private static func logAppGroupFailure() {
         let who = Bundle.main.bundlePath.hasSuffix(".appex") ? "extension" : "main app"
         logDiagnostic("App Group unavailable to \(who). "
-                    + AppEntitlements.appGroupDiagnosis(required: "group.com.vkturnproxy.app"),
+                    + AppEntitlements.appGroupDiagnosis(required: AppEntitlements.sharedGroup),
                       category: "AppGroup")
     }
 
@@ -75,11 +99,42 @@ class SharedLogger {
 
     /// Append a timestamped log line to the shared log file.
     func log(_ message: String) {
-        guard let url = fileURL else { return }
         let ts = dateFormatter.string(from: Date())
         let line = "[\(ts)] \(message)\n"
+        let isExtension = Bundle.main.bundlePath.hasSuffix(".appex")
+        if let url = fileURL {
+            queue.async { [self] in
+                appendData(line.data(using: .utf8)!, to: url)
+            }
+        }
+        // The extension ALWAYS mirrors into the keychain as well: a re-signed
+        // build can give the app and the extension DIFFERENT App Group
+        // containers (the log proves it — the app writes its own file while
+        // the extension's lines never appear), and the keychain group is the
+        // one channel both signatures share. The app needs the mirror only
+        // when it has no file of its own.
+        if isExtension || fileURL == nil {
+            appendToKeychain(line)
+        }
+    }
+
+    /// The keychain mirror: batched, bounded, and only used when the shared
+    /// file cannot exist. `queue` serialises it with the file writer.
+    private func appendToKeychain(_ text: String) {
         queue.async { [self] in
-            appendData(line.data(using: .utf8)!, to: url)
+            keychainPending.append(text)
+            let now = Date()
+            guard now.timeIntervalSince(keychainLastFlush) >= 2
+                    || keychainPending.count >= 50 else { return }
+            keychainLastFlush = now
+            let chunk = keychainPending.joined()
+            keychainPending.removeAll()
+            var data = SharedKeychain.read(account: Self.keychainAccount) ?? Data()
+            data.append(chunk.data(using: .utf8) ?? Data())
+            if data.count > Self.keychainLogLimit {
+                data = data.suffix(Self.keychainLogLimit)
+            }
+            SharedKeychain.write(data, account: Self.keychainAccount)
         }
     }
 
@@ -99,9 +154,14 @@ class SharedLogger {
 
     /// Append raw data (used by Go bridge for already-timestamped log lines).
     func logRaw(_ data: Data) {
-        guard let url = fileURL else { return }
-        queue.async { [self] in
-            appendData(data, to: url)
+        let isExtension = Bundle.main.bundlePath.hasSuffix(".appex")
+        if let url = fileURL {
+            queue.async { [self] in
+                appendData(data, to: url)
+            }
+        }
+        if isExtension || fileURL == nil {
+            appendToKeychain(String(decoding: data, as: UTF8.self))
         }
     }
 
@@ -242,6 +302,8 @@ class SharedLogger {
 
     /// Delete all log contents (current and rotated).
     func clearLogs() {
+        SharedKeychain.remove(account: "log.app")
+        SharedKeychain.remove(account: "log.tunnel")
         guard let url = fileURL else { return }
         let archive = rotatedURL(for: url)
         queue.async {

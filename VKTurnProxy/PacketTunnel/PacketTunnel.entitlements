@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+﻿<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -8,6 +8,7 @@
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>
+		<string>group.e7646f4c0fb134c4.1</string>
 		<string>group.com.vkturnproxy.app</string>
 	</array>
 	<!-- Shared keychain group for the VKAuth logged-in cookie (VKCookieStore),
@@ -20,7 +21,7 @@
 	     to return non-nil network data. Without this, fetchCurrent silently
 	     returns nil even from a VPN extension context (verified 2026-05-11
 	     build 78: zero ssid="..." entries in [PathMonitor] log lines).
-	     wifi-info is the lighter-weight option vs HotspotConfiguration —
+	     wifi-info is the lighter-weight option vs HotspotConfiguration вЂ”
 	     read-only access to current WiFi network metadata, no joining /
 	     configuring capability. -->
 	<key>com.apple.developer.networking.wifi-info</key>

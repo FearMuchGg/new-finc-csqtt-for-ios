@@ -1593,9 +1593,16 @@ class TunnelManager: ObservableObject {
         }
     }
 
-    /// A routing change that was not confirmed. Surfaces it under the switch,
-    /// and for the dangerous direction repairs it the one way that cannot
-    /// itself fail to be confirmed.
+    /// A routing change that was not confirmed.
+    ///
+    /// 🚨 THE RETURN TO THE TUNNEL DOES NOT REBUILD THE VPN. It used to call
+    /// `switchAndReconnect` — so turning DIRECT off cost a full reconnect:
+    /// the session dropped, the pool re-ramped, and the user paid a fresh
+    /// start for a routing change that had simply not been acknowledged.
+    /// Now the switch is retried through the extension directly: the profile
+    /// already says "tunnelled", and the next ordinary connect would put the
+    /// full routes back even if this attempt is lost. The error is reported,
+    /// the tunnel is not touched.
     private func directChangeUnconfirmed(wanted direct: Bool,
                                         message: String,
                                         from source: DirectChangeSource) async {
@@ -1605,29 +1612,21 @@ class TunnelManager: ObservableObject {
         // charging them a reconnect — which would end DIRECT anyway.
         guard !direct else { return }
 
-        // The source belongs on THIS line above all others: it is the one that
-        // reports a possible leak, and the Live Activity path is where it is
-        // most likely — that repair runs on borrowed time inside perform().
-        SharedLogger.shared.log("[App] direct: 🚨 an unconfirmed return to the tunnel may be a LEAK "
-            + "— reconnecting, which rebuilds the full-tunnel routes from scratch "
+        SharedLogger.shared.log("[App] direct: an unconfirmed return to the tunnel "
+            + "— retrying the routes, NOT reconnecting "
             + "[asked from \(source.rawValue)]")
-        directModeError = message + " Reconnecting to restore it."
-        let outcome = await switchAndReconnect(to: ServerStore.shared.activeServerId, because: .directRepair)
-        refreshDirectMode()
-        if case .refusedUnseeded(let why) = outcome {
-            // Not rebuilt: a csqtt start the probe knew would meet a captcha was
-            // refused, and the tunnel stays stopped until Connect.
-            directModeError = "Routing could not be confirmed, and the tunnel could not be rebuilt from here. " + why
-        } else if case .refusedUncleared(let blocked) = outcome {
-            // Not rebuilt either: the old auth mode's cred cache could not be deleted.
-            directModeError = "Routing could not be confirmed, and the tunnel could not be rebuilt from here. " + blocked
-        } else if directMode {
-            // The rebuilt profile should be full-tunnel; if it is not, say so
-            // rather than leaving the switch to imply everything is fine.
-            directModeError = "Reconnected, but routing is still bypassing the tunnel."
-        } else {
-            directModeError = "Routing could not be confirmed, so the tunnel was rebuilt."
+
+        // Один повторный round trip: у расширения то же намерение, а профиль
+        // уже сохранён как «туннель». Переподключения здесь нет намеренно.
+        switch await confirmDirectApplied(false) {
+        case .applied(false):
+            directModeError = nil
+        case .applied(true):
+            directModeError = message
+        case .silent:
+            directModeError = message
         }
+        refreshDirectMode()
     }
 
     /// What the extension said about the routes, as opposed to what we asked for.
@@ -2563,9 +2562,39 @@ class TunnelManager: ObservableObject {
         }
     }
 
+    /// Зеркало счётчиков — второй источник, когда канал providerMessage закрыт.
+    ///
+    /// Расширение раз в две секунды пишет JSON в общий контейнер и в keychain.
+    /// Формат keychain: "метка времени\n{json}", файл — просто JSON.
+    private func readMirroredStats() -> TunnelStats? {
+        for url in SharedChannel.allContainerURLs {
+            if let json = StatsMirror.read(from: url),
+               let data = json.data(using: .utf8),
+               let stats = try? JSONDecoder().decode(TunnelStats.self, from: data) {
+                return stats
+            }
+        }
+        if let data = SharedKeychain.read(account: "stats"),
+           let text = String(data: data, encoding: .utf8),
+           let newline = text.firstIndex(of: "\n") {
+            let json = String(text[text.index(after: newline)...])
+            if let d = json.data(using: .utf8),
+               let stats = try? JSONDecoder().decode(TunnelStats.self, from: d) {
+                return stats
+            }
+        }
+        return nil
+    }
+
     private func fetchStats() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         guard let msg = "get_stats".data(using: .utf8) else { return }
+        // Если канал уже признан закрытым, счётчики берём из зеркала:
+        // это единственный способ показать живые цифры без providerMessage.
+        if live.statsChannelDown, let mirrored = readMirroredStats() {
+            live.stats = mirrored
+            live.statsReceivedOnce = true
+        }
         // Watchdog: sendProviderMessage can fail two ways — it throws (caught
         // below), or it is accepted and the reply never arrives. On a
         // third-party re-signed build the OS refuses the channel outright

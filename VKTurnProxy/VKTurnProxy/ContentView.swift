@@ -664,6 +664,14 @@ struct SettingsView: View {
             }
 
             Section {
+                NavigationLink(destination: SubscriptionsView()) {
+                    Label("Subscriptions", systemImage: "arrow.triangle.2.circlepath")
+                }
+            } footer: {
+                Text("One subscription uses one device for all of its servers.")
+            }
+
+            Section {
                 NavigationLink(destination: AdvancedView()) {
                     Label("Advanced", systemImage: "slider.horizontal.3")
                 }
@@ -1970,6 +1978,9 @@ struct LogsView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
+            // The floating bar's clearance comes from the root safeAreaInset
+            // now (see ContentView). This row used to carry its own 84pt and
+            // would add a second, taller gap on top of it.
         }
         .navigationTitle("Logs")
         .onAppear { loadLogs() }
@@ -2004,7 +2015,16 @@ struct LogsView: View {
                   + "replaced with \u{FFFD} so it could be shown. The RAW bytes are in the Share "
                   + "export; the text around each \u{FFFD} is what names the writer.\n\n"
                 : ""
-            logText = banner + truncated(snapshot.text)
+            var combinedText = banner + snapshot.text
+            // The extension's own lines may live in a DIFFERENT App Group
+            // container on a re-signed build; its keychain mirror is appended
+            // whenever it has anything, so the Logs screen shows both sides.
+            if let data = SharedKeychain.read(account: "log.tunnel"),
+               let tunnelTail = String(data: data, encoding: .utf8),
+               !tunnelTail.isEmpty {
+                combinedText += "\n\n[keychain mirror — tunnel extension]\n" + tunnelTail
+            }
+            logText = truncated(combinedText)
             return
         }
         // Empty result. Distinguish "intentionally empty" (Clear was
@@ -2058,6 +2078,21 @@ struct LogsView: View {
         // lag. So: cache the result for `fallbackTTL` seconds, refresh
         // in a background task, and only one fetch may be in flight at
         // a time.
+        // Keychain mirror: the only channel that survives a re-signed build
+        // (no App Group, no providerMessage). Prefer it to the os_log
+        // fallback — it is the extension's own tail, not only ours. Two
+        // accounts, one per process.
+        let mirroredApp = SharedKeychain.read(account: "log.app")
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let mirroredTunnel = SharedKeychain.read(account: "log.tunnel")
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        if !mirroredApp.isEmpty || !mirroredTunnel.isEmpty {
+            usingOSLogFallback = false
+            logText = truncated("[keychain mirror — App Group unavailable]\n"
+                                + mirroredApp + mirroredTunnel)
+            return
+        }
+
         usingOSLogFallback = true
 
         // Show last-cached content immediately if we have any; otherwise
@@ -2097,7 +2132,7 @@ struct LogsView: View {
                 // really has. See AppEntitlements.swift for why this is the
                 // common case (GitHub #7, #8, #59).
                 reason = "App Group container unavailable to main app.\n"
-                       + AppEntitlements.appGroupDiagnosis(required: "group.com.vkturnproxy.app")
+                       + AppEntitlements.appGroupDiagnosis(required: AppEntitlements.sharedGroup)
             } else if !status.currentExists && !status.archivedExists {
                 reason = "Log file doesn't exist yet at \(status.containerPath)/vpn.log (fresh install or container reset)"
             } else if status.currentBytes == 0 && status.archivedBytes <= 0 {
@@ -2159,16 +2194,24 @@ struct LogsView: View {
     /// a temp file so the user can still attach a log to a bug report
     /// even when the App Group file is empty.
     private func exportShareableLogURL() -> URL? {
+        var data = Data()
         if let url = SharedLogger.shared.exportSnapshotURL(),
-           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = attrs[.size] as? Int, size > 0 {
-            return url
+           let fileData = try? Data(contentsOf: url) {
+            data.append(fileData)
         }
-        // SharedLogger empty — write the on-screen fallback text to a
-        // temp file so Share has something to attach.
+        // The extension's lines can live ONLY in its keychain mirror when the
+        // two processes were signed into different App Groups; an export
+        // without them reads as "the extension is silent" when it is not.
+        for account in ["log.tunnel", "log.app"] {
+            guard let tail = SharedKeychain.read(account: account), !tail.isEmpty else { continue }
+            data.append(Data("\n\n===== keychain mirror: \(account) =====\n".utf8))
+            data.append(tail)
+        }
+        if data.isEmpty { data = Data(logText.utf8) }
+        guard !data.isEmpty else { return nil }
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vpn-export-oslog.log")
-        try? logText.write(to: tmp, atomically: true, encoding: .utf8)
+            .appendingPathComponent("vpn-export.log")
+        try? data.write(to: tmp, options: .atomic)
         return FileManager.default.fileExists(atPath: tmp.path) ? tmp : nil
     }
 }

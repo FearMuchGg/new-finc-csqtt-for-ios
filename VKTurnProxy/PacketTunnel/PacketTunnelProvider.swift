@@ -347,9 +347,57 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         logMsg(stopped ? "\(stage): the tunnel was stopped during the start — tearing down whatever stopTunnel has not yet" : line)
         stopAuthErrorWatchdog()
         stopPathMonitoring()
+        stopStatsMirror()
         backend.turnOff()
         clearBackend(backend)
         completionHandler(stopped ? Self.stoppedDuringStartError() : error)
+    }
+
+
+    // MARK: - Зеркала состояния
+
+    /// Копия счётчиков в общем контейнере и в keychain.
+    ///
+    /// Это второй источник для приложения: канал providerMessage на сборке,
+    /// подписанной чужим профилем, может быть закрыт, и тогда приложение
+    /// показывает нули над живым туннелем. Файл в контейнере виден сразу
+    /// после записи, keychain работает даже когда App Group недоступен.
+    private var statsMirrorTimer: DispatchSourceTimer?
+
+    private func startStatsMirror(_ backend: TunnelBackend) {
+        statsMirrorTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopRequested else { return }
+            guard let live = self.backend, live == backend else { return }
+            guard let json = live.stats(), !json.isEmpty, json != "{}" else { return }
+            let now = Date().timeIntervalSince1970
+            for url in SharedChannel.allContainerURLs {
+                StatsMirror.write(json: json, into: url)
+            }
+            let payload = "\(now)\n\(json)"
+            SharedKeychain.write(Data(payload.utf8), account: "stats")
+            os_log("CSQTT_STATS %{public}s",
+                   log: OSLog(subsystem: "com.vkturnproxy.tunnel", category: "StatsMirror"),
+                   json)
+        }
+        timer.resume()
+        statsMirrorTimer = timer
+        logMsg("stats mirror: started (container=\(AppGroup.containerURL?.lastPathComponent ?? "nil"))")
+    }
+
+    private func stopStatsMirror() {
+        statsMirrorTimer?.cancel()
+        statsMirrorTimer = nil
+        StatsMirror.clear(from: AppGroup.containerURL)
+        DirectMirror.clear(from: AppGroup.containerURL)
+        for url in SharedChannel.allContainerURLs {
+            StatsMirror.clear(from: url)
+            DirectMirror.clear(from: url)
+        }
+        SharedKeychain.remove(account: "stats")
+        SharedKeychain.remove(account: "direct")
     }
 
     // MARK: - Tunnel Lifecycle
@@ -709,6 +757,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     if isCSQTT {
                         self.startCsqttWatchdog(backend)
                     }
+                    self.startStatsMirror(backend)
                     completionHandler(nil)
 
                     // Hand the machine the mode the tunnel actually came up in.
@@ -899,6 +948,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         _stopRequested = true
         backendLock.unlock()
         stopPathMonitoring()
+        stopStatsMirror()
         stopAuthErrorWatchdog()
         stopCsqttWatchdog()
 
@@ -1495,6 +1545,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func directBecameReady(initial: Bool) {
         directSync = DirectRouteSync(applied: initial)
         directReady = true
+        DirectMirror.write(direct: initial, into: AppGroup.containerURL)
+        SharedKeychain.write(Data("\(Date().timeIntervalSince1970)\n\(initial ? 1 : 0)".utf8), account: "direct")
         logMsg("direct: the tunnel came up \(initial ? "DIRECT" : "tunnelled") "
             + "in its FIRST settings — no second apply needed")
         if let pending = directPendingBeforeReady {

@@ -441,7 +441,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         if let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
            let group = cfg["app_group"] as? String, !group.isEmpty {
             SharedLogger.shared.adoptSharedGroup(group)
-            logMsg("shared log container: \(SharedLogger.shared.logFilePath?.deletingLastPathComponent().lastPathComponent ?? "unavailable") (requested group \(group))")
+            // Log the whole path: the Go pool derives creds-pool.json from its
+            // DIRECTORY, so seeing the file name alone would not tell whether
+            // the adoption actually moved the container.
+            logMsg("shared log path: \(SharedLogger.shared.logFilePath ?? "unavailable") (requested group \(group))")
         }
 
         // Set Go timezone BEFORE wgSetLogFilePath so the first Go log line

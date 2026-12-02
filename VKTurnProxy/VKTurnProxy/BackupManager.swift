@@ -55,15 +55,53 @@ enum BackupManager {
     /// changes (new top-level fields, restructured settings, etc.).
     static let supportedConfigVersion = 1
 
+    /// Every App-Group container this build can actually reach, best first.
+    ///
+    /// 🚨 The literal `group.com.vkturnproxy.app` this used to be is exactly
+    /// the identifier a re-signed IPA does NOT carry: the re-signer substitutes
+    /// its own team and its own groups, so `containerURL` answered nil and every
+    /// caller reported "App Group container is unavailable. Check entitlements"
+    /// while the extension was happily writing `creds-pool.json` into a
+    /// container the app could reach all along — it simply never asked about
+    /// that one.
+    ///
+    /// `AppGroup.containerURL` is the resolver the rest of the app already uses
+    /// (SharedLogger's `vpn.log`, the stats/direct mirrors, and the Go pool,
+    /// which derives its cache directory from the log file path). Asking the
+    /// same resolver is what keeps the reset, the backup and the pool from
+    /// naming three different files.
+    static var containers: [URL] {
+        var urls: [URL] = []
+        if let url = AppGroup.containerURL { urls.append(url) }
+        for url in AppGroup.allContainerURLs where !urls.contains(url) {
+            urls.append(url)
+        }
+        // Absent from a re-signed signature by construction, but asking costs
+        // nothing and covers a container the ordered resolver left out.
+        if let url = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AppGroup.canonical),
+           !urls.contains(url) {
+            urls.append(url)
+        }
+        return urls
+    }
+
     /// Path to the App Group's creds-pool.json. Mirrors the Go-side
     /// `filepath.Dir(logFilePath) + "/creds-pool.json"` and the Swift-side
-    /// `CredCache.cacheURL`. Kept here as a private duplicate so the
-    /// backup logic is self-contained and won't break if CredCache ever
-    /// computes the path differently.
+    /// `CredCache.cacheURL`.
+    ///
+    /// A container that already HOLDS the file wins over the highest-ranked
+    /// one, so an export describes and an import replaces the pool the extension
+    /// is really using instead of writing a second copy beside it.
     private static var credsPoolURL: URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.com.vkturnproxy.app"
-        )?.appendingPathComponent("creds-pool.json")
+        let name = "creds-pool.json"
+        let dirs = containers
+        guard let first = dirs.first else { return nil }
+        for dir in dirs {
+            let url = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return first.appendingPathComponent(name)
     }
 
     // MARK: - Build current snapshot
@@ -365,18 +403,36 @@ enum BackupManager {
     /// file that is already gone is success; a file that could not be deleted
     /// throws, after the others were still attempted.
     static func resetTurnCache() throws {
-        guard let dir = credsPoolURL?.deletingLastPathComponent() else {
-            throw BackupError.noContainer
+        let dirs = containers
+        guard !dirs.isEmpty else {
+            // No container means the extension had nowhere to persist a pool:
+            // the Go side logs "cred cache DISABLED — no App Group container"
+            // and every connect mints fresh credentials. The post-condition of
+            // this action ("no cached credential survives anywhere this build
+            // could load one from") is therefore already true, and calling it an
+            // error only told the user to check entitlements they cannot fix.
+            SharedLogger.shared.log("[AppDebug] Backup: Reset TURN Cache — no App Group container in this build, nothing is stored on disk")
+            return
         }
-        let result = TurnCacheFiles.reset(in: dir)
-        for name in result.deleted {
+        var deleted: [String] = []
+        var absent: [String] = []
+        var failed: [String: String] = [:]
+        for dir in dirs {
+            let result = TurnCacheFiles.reset(in: dir)
+            deleted += result.deleted
+            absent += result.absent
+            for (name, why) in result.failed {
+                failed[name] = "\(dir.lastPathComponent)/\(name): \(why)"
+            }
+        }
+        for name in Set(deleted).sorted() {
             SharedLogger.shared.log("[AppDebug] Backup: deleted \(name) (Reset TURN Cache)")
         }
-        for name in result.absent {
+        for name in Set(absent).sorted() where !deleted.contains(name) {
             SharedLogger.shared.log("[AppDebug] Backup: Reset TURN Cache — \(name) already absent")
         }
-        if !result.failed.isEmpty {
-            let what = result.failed.keys.sorted().map { "\($0): \(result.failed[$0] ?? "")" }.joined(separator: "; ")
+        if !failed.isEmpty {
+            let what = failed.keys.sorted().compactMap { failed[$0] }.joined(separator: "; ")
             throw BackupError.writeFailed("delete TURN cache: \(what)")
         }
     }

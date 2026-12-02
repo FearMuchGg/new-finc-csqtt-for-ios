@@ -32,19 +32,55 @@ struct VKProfileEntry: Codable {
 }
 
 enum VKProfileCache {
-    private static let appGroupID = "group.com.vkturnproxy.app"
     private static let filename = "vk_profile.json"
 
-    /// File URL inside the shared App Group container. Returns nil if
-    /// the App Group entitlement isn't granted (shouldn't happen in
-    /// production builds; defensive against misconfigured dev profiles).
-    private static var fileURL: URL? {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupID
-        ) else {
-            return nil
+    /// Directories `vk_profile.json` may live in, best first.
+    ///
+    /// 🚨 Not a literal `group.com.vkturnproxy.app`. The Go side reads the
+    /// profile from `filepath.Dir(logFilePath)`, i.e. from the container this
+    /// process was actually configured with — `AppGroup.containerURL`. A
+    /// literal identifier answers nil on a re-signed build (its signature
+    /// carries a different group), and every caller then behaves as if no
+    /// profile existed while the real file sat one container away. That is the
+    /// exact shape of "Reset Captured Browser Profile failed — check
+    /// entitlements" on a sideloaded IPA.
+    ///
+    /// `AppGroup.allContainerURLs` is appended because app and extension can be
+    /// signed into different grants; a capture written under whichever grant has
+    /// the file still has to be found — and deleted — by this process.
+    static var directories: [URL] {
+        var dirs: [URL] = []
+        if let url = AppGroup.containerURL { dirs.append(url) }
+        for url in AppGroup.allContainerURLs where !dirs.contains(url) {
+            dirs.append(url)
         }
-        return container.appendingPathComponent(filename)
+        // The upstream group is normally absent from a re-signed signature, but
+        // asking costs nothing and covers a container the ordered resolver left
+        // out.
+        if let url = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AppGroup.canonical),
+           !dirs.contains(url) {
+            dirs.append(url)
+        }
+        return dirs
+    }
+
+    /// File URL inside the shared App Group container. Nil only when this build
+    /// can reach NO container at all — in which case nothing is stored on disk
+    /// and the callers below treat it as "no profile" rather than as an error.
+    ///
+    /// A directory that already holds a profile is preferred over the
+    /// highest-ranked one, so a capture written by the OTHER process's grant is
+    /// read, merged and deleted instead of being shadowed by an empty first
+    /// candidate.
+    private static var fileURL: URL? {
+        let candidates = directories
+        guard let first = candidates.first else { return nil }
+        for dir in candidates {
+            let url = dir.appendingPathComponent(filename)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return first.appendingPathComponent(filename)
     }
 
     /// Persist a captured profile. Atomic write — readers (Go side in the
@@ -155,19 +191,43 @@ enum VKProfileCache {
     /// nothing on empty input — this proactively removes the file so
     /// Go-side `loadSavedVKProfile` returns nil immediately, forcing
     /// the auto-solver back to generated browser_fp.
+    ///
+    /// 🚨 Deletes in EVERY reachable container, and treats "no container at
+    /// all" as a SUCCESS, not a failure. The post-condition is "no
+    /// vk_profile.json anywhere this build could read one from", and a build
+    /// whose signature grants no App Group cannot have written one in the first
+    /// place — reporting that as "Reset Failed — check entitlements" sent the
+    /// user hunting for a broken button when the storage layer was simply off.
+    /// The UI says the difference (ContentView.handleResetProfile), because
+    /// "nothing is stored" and "the stored one is gone" are different news.
     static func delete() throws {
-        guard let url = fileURL else {
-            throw BackupError.noContainer
+        let dirs = directories
+        guard !dirs.isEmpty else {
+            SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: no App Group container in this build — nothing is stored on disk")
+            return
         }
-        do {
-            try FileManager.default.removeItem(at: url)
-            SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: removed vk_profile.json")
-        } catch CocoaError.fileNoSuchFile {
-            SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: file already absent")
-        } catch let nsErr as NSError where nsErr.code == NSFileNoSuchFileError {
-            SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: file already absent")
-        } catch {
-            throw error
+        var failures: [String] = []
+        var removed = 0
+        for dir in dirs {
+            let url = dir.appendingPathComponent(filename)
+            do {
+                try FileManager.default.removeItem(at: url)
+                removed += 1
+                SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: removed \(url.path)")
+            } catch CocoaError.fileNoSuchFile {
+                // Already absent here: the post-condition still holds for this
+                // directory, and the next one may still hold the file.
+            } catch let nsErr as NSError where nsErr.code == NSFileNoSuchFileError {
+                // Same ENOENT, Foundation flavour.
+            } catch {
+                failures.append("\(url.path): \(error.localizedDescription)")
+            }
+        }
+        if !failures.isEmpty {
+            throw BackupError.writeFailed("delete vk_profile.json: " + failures.joined(separator: "; "))
+        }
+        if removed == 0 {
+            SharedLogger.shared.log("[AppDebug] VKProfileCache.delete: file already absent in all \(dirs.count) container(s)")
         }
     }
 }

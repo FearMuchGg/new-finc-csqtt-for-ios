@@ -598,7 +598,7 @@ class TunnelManager: ObservableObject {
                 // login WebView if missing/expired), push it into the main-app
                 // Go runtime, then do ONE cookie-probe to validate it + seed the
                 // first TURN cred. NO anonymous fallback (matches the Go side).
-                UserDefaults(suiteName: "group.com.vkturnproxy.app")?.removeObject(forKey: "vkauth_error")
+                AppGroup.defaults()?.removeObject(forKey: "vkauth_error")
 
                 if !VKCookieStore.isValid() {
                     SharedLogger.shared.log("[AppDebug] VKAuth: no valid cookie — presenting login WebView")
@@ -1091,7 +1091,7 @@ class TunnelManager: ObservableObject {
             //      pre-bootstrap somehow didn't run (defensive; normally we
             //      always have seeded.address here).
             //   3. The VPS peerAddress as last-resort fallback.
-            let shared = UserDefaults(suiteName: "group.com.vkturnproxy.app")
+            let shared = AppGroup.defaults()
             let savedTurnIP = shared?.string(forKey: "lastTurnServerIP") ?? ""
             // Parse host from seeded.address ("host:port" format).
             let seededHost: String = {
@@ -1148,7 +1148,17 @@ class TunnelManager: ObservableObject {
                 "use_cookie_auth": config.useCookieAuth,
                 // VKAuth call links (cookie mode): the pool spreads conns across
                 // each call's 2 TURN relays. Not a secret — just call link IDs.
-                "vk_cookie_links": config.cookieLinks
+                "vk_cookie_links": config.cookieLinks,
+                // WHICH container the app can actually read. The extension's own
+                // grant is not necessarily the same one (a re-signer registers
+                // groups per bundle id), and its file would then be invisible to
+                // the app while both look healthy. SharedLogger.adoptSharedGroup
+                // points the shared log at this container, and the Go pool
+                // derives creds-pool.json from that same directory — so this one
+                // key decides where the log, the TURN cache and the captured
+                // browser profile all land. Empty = "ask my own signature", the
+                // old behaviour.
+                "app_group": AppGroup.current ?? ""
             ]
 
             // Full-tunnel mode (Step 4 of the APNs-through-tunnel refactor).
@@ -2331,7 +2341,7 @@ class TunnelManager: ObservableObject {
                     // If the extension self-stopped due to a rejected VKAuth
                     // cookie, it wrote the reason to the App Group before
                     // cancelling — surface it (and clear it so it shows once).
-                    if let shared = UserDefaults(suiteName: "group.com.vkturnproxy.app"),
+                    if let shared = AppGroup.defaults(),
                        let ae = shared.string(forKey: "vkauth_error"), !ae.isEmpty {
                         self.errorMessage = "Сессия VK отклонена или истекла. Войдите заново в Настройках."
                         shared.removeObject(forKey: "vkauth_error")
@@ -2977,12 +2987,20 @@ class TunnelManager: ObservableObject {
     /// Still NOT included in connection links: device identity, not deployment
     /// config, so two devices never collide on the server's WG-peer pool.
     private func wrapADeviceID() -> String {
-        let suite = UserDefaults(suiteName: "group.com.vkturnproxy.app")
-        if let existing = suite?.string(forKey: "wrapADeviceID"), !existing.isEmpty {
+        // 🚨 `?? .standard` is deliberate, not a fallback for tidiness. On a
+        // build with no App Group suite the lookup used to answer nil, so this
+        // minted a FRESH UUID on every single connect — and the server keys the
+        // WireGuard peer and tunnel IP on this value, so each connect
+        // re-provisioned instead of resuming. The value is read only by this
+        // process (it travels to the extension inside providerConfiguration),
+        // so the app's own defaults keep it stable where the shared suite
+        // cannot.
+        let suite = AppGroup.defaults() ?? UserDefaults.standard
+        if let existing = suite.string(forKey: "wrapADeviceID"), !existing.isEmpty {
             return existing
         }
         let id = UUID().uuidString
-        suite?.set(id, forKey: "wrapADeviceID")
+        suite.set(id, forKey: "wrapADeviceID")
         SharedLogger.shared.log("[AppDebug] WRAP-A: generated stable deviceID \(id)")
         return id
     }
@@ -2994,12 +3012,15 @@ class TunnelManager: ObservableObject {
     /// connect would work exactly once and then be DENIED:device_mismatch
     /// (user-caught 2026-09-06); this is WRAP-A's wrapADeviceID() for csqtt.
     private func csqttFallbackDeviceID() -> String {
-        let suite = UserDefaults(suiteName: "group.com.vkturnproxy.app")
-        if let existing = suite?.string(forKey: "csqttDeviceID"), !existing.isEmpty {
+        // Same reasoning as wrapADeviceID(): a fresh UUID per connect makes the
+        // server answer DENIED:device_mismatch after the first one, because it
+        // binds the password to the device id it saw first.
+        let suite = AppGroup.defaults() ?? UserDefaults.standard
+        if let existing = suite.string(forKey: "csqttDeviceID"), !existing.isEmpty {
             return existing
         }
         let id = UUID().uuidString
-        suite?.set(id, forKey: "csqttDeviceID")
+        suite.set(id, forKey: "csqttDeviceID")
         SharedLogger.shared.log("[AppDebug] csqtt: generated stable fallback deviceID \(id)")
         return id
     }

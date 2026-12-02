@@ -156,10 +156,18 @@ enum CredCache {
 
     /// App Group container path matching SharedLogger's vpn.log directory
     /// and the Go-side `filepath.Dir(logFilePath) + "/creds-pool.json"`.
+    ///
+    /// 🚨 This must go through `AppGroup.containerURL`, the ONE resolver, not
+    /// through a literal group identifier. The Go pool derives its cache path
+    /// from the log file path the extension was configured with, i.e. from
+    /// exactly the container `AppGroup.containerURL` returns. A literal
+    /// `group.com.vkturnproxy.app` resolves to nil on every build whose
+    /// signature carries a different group (a third-party re-sign), and then
+    /// this side reads "no cache" while a perfectly good `creds-pool.json`
+    /// sits in the container the extension is really using — which is why the
+    /// Settings reset used to fail while the cache was still there.
     static var cacheURL: URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.com.vkturnproxy.app"
-        )?.appendingPathComponent("creds-pool.json")
+        AppGroup.containerURL?.appendingPathComponent("creds-pool.json")
     }
 
     /// Loads the cache and returns the first valid cred (any slot), or

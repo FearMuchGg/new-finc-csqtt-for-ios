@@ -947,8 +947,18 @@ struct SettingsView: View {
     private func handleReset() {
         do {
             try BackupManager.resetTurnCache()
-            alertTitle = "TURN Cache Cleared"
-            alertMessage = "Cached TURN credentials deleted for every transport (native and csqtt). The pool will be rebuilt on next connect."
+            // The reset itself is a success either way; the NEWS differs. A
+            // build with no App Group container never had a file to delete, and
+            // saying "Cache Cleared" there hides the real condition — the pool
+            // is disabled, so every connect mints fresh TURN credentials.
+            if AppGroup.containerURL == nil {
+                alertTitle = "Nothing to Clear"
+                alertMessage = "There is no TURN cache to delete on this build.\n\n"
+                    + AppEntitlements.appGroupStorageSummary()
+            } else {
+                alertTitle = "TURN Cache Cleared"
+                alertMessage = "Cached TURN credentials deleted for every transport (native and csqtt). The pool will be rebuilt on next connect."
+            }
         } catch {
             alertTitle = "Reset Failed"
             alertMessage = error.localizedDescription
@@ -958,8 +968,14 @@ struct SettingsView: View {
     private func handleResetProfile() {
         do {
             try BackupManager.resetCapturedProfile()
-            alertTitle = "Captured Browser Profile Cleared"
-            alertMessage = "vk_profile.json deleted. The auto-PoW solver will use generated values until the next manual captcha solve re-captures fresh ones."
+            if AppGroup.containerURL == nil {
+                alertTitle = "Nothing to Clear"
+                alertMessage = "No captured browser profile is stored on this build.\n\n"
+                    + AppEntitlements.appGroupStorageSummary()
+            } else {
+                alertTitle = "Captured Browser Profile Cleared"
+                alertMessage = "vk_profile.json deleted. The auto-PoW solver will use generated values until the next manual captcha solve re-captures fresh ones."
+            }
         } catch {
             alertTitle = "Reset Failed"
             alertMessage = error.localizedDescription

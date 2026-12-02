@@ -226,13 +226,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // machinery still carries TURN IP, so current builds behave the same
     // whether serverAddress matches or not. After Step 4, excludedRoutes
     // is ignored and serverAddress becomes the only mechanism.
-    private static let sharedDefaultsSuiteName = "group.com.vkturnproxy.app"
     private static let turnServerIPKey = "lastTurnServerIP"
+
+    /// The shared suite is resolved through `AppGroup.defaults()`, never through
+    /// a literal group identifier: `group.com.vkturnproxy.app` is exactly what a
+    /// re-signed build's signature does NOT carry, and
+    /// `UserDefaults(suiteName:)` then answers nil — silently dropping the TURN
+    /// server IP (the next connect falls back to the VPS address) and the VKAuth
+    /// rejection reason (the app then shows a generic disconnect).
+    private static var sharedDefaults: UserDefaults? { AppGroup.defaults() }
 
     private func persistTurnServerIP(_ ip: String) {
         guard !ip.isEmpty else { return }
-        guard let shared = UserDefaults(suiteName: Self.sharedDefaultsSuiteName) else {
-            logMsg("persistTurnServerIP: UserDefaults(suiteName:) returned nil — AppGroup misconfigured?")
+        guard let shared = Self.sharedDefaults else {
+            logMsg("persistTurnServerIP: no App Group suite in this build — AppGroup misconfigured?")
             return
         }
         if shared.string(forKey: Self.turnServerIPKey) != ip {
@@ -247,7 +254,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let authErrorKey = "vkauth_error"
 
     private func persistAuthError(_ msg: String) {
-        guard let shared = UserDefaults(suiteName: Self.sharedDefaultsSuiteName) else { return }
+        guard let shared = Self.sharedDefaults else { return }
         shared.set(msg, forKey: Self.authErrorKey)
     }
 
@@ -418,6 +425,24 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         _stopRequested = false
         backendLock.unlock()
         startPathMonitoring()
+
+        // Adopt the APP's App Group FIRST — before the log path is handed to Go.
+        //
+        // Why before: bridge.go derives the credential cache as
+        // `filepath.Dir(logFilePath) + "/creds-pool.json"` (and csqtt's pool the
+        // same way), so the log path decides where the pool lives. Adopting
+        // after wgSetLogFilePath would leave an existing pool in the extension's
+        // own container while the app — signed into a different grant — reports
+        // an empty cache and fails to reset it.
+        //
+        // The container is only adopted when THIS process is entitled to it;
+        // `adoptSharedGroup` re-points nothing on a nil lookup, so an extension
+        // whose signature lacks the app's group keeps its own working one.
+        if let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+           let group = cfg["app_group"] as? String, !group.isEmpty {
+            SharedLogger.shared.adoptSharedGroup(group)
+            logMsg("shared log container: \(SharedLogger.shared.logFilePath?.deletingLastPathComponent().lastPathComponent ?? "unavailable") (requested group \(group))")
+        }
 
         // Set Go timezone BEFORE wgSetLogFilePath so the first Go log line
         // ("wgSetLogFilePath: ...") gets a local-time timestamp. Reversed

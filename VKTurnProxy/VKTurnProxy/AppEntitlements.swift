@@ -123,6 +123,28 @@ struct AppEntitlements: Sendable {
         """
     }
 
+    /// Compact explanation for a STORAGE action (reset, export, import) rather
+    /// than for a refused VPN call: what this build is signed with, and what
+    /// that means for files on disk. Shorter than `appGroupDiagnosis`, whose
+    /// reinstall instructions matter only when the user is trying to get the
+    /// file-backed features back.
+    static func appGroupStorageSummary() -> String {
+        let e = current
+        if let err = e.error {
+            return "This build's entitlements could not be read (\(err)), so it is unknown whether its App Group container is available."
+        }
+        let team = e.effectiveTeam ?? "unknown team"
+        let groups = e.applicationGroups.isEmpty
+            ? "none" : e.applicationGroups.joined(separator: ", ")
+        if e.hasAppGroup(sharedGroup) {
+            return "This build IS entitled to \(sharedGroup) (team \(team)), so the container should exist — an unexpected state worth reporting."
+        }
+        return "This build is not entitled to \(sharedGroup): it was signed by team "
+             + "\(team) with App Groups \(groups). The TURN credential cache and the "
+             + "captured browser profile live in that container, so this build never "
+             + "writes them to disk."
+    }
+
     /// Why a VPN-configuration call was refused — read off THIS binary's own
     /// signature rather than guessed from the error.
     ///

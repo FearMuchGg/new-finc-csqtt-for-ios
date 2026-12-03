@@ -40,12 +40,17 @@ func TestOKLoginPageMarkers(t *testing.T) {
 	loginPages := []string{
 		`<input type="text" name="st.email">`,
 		`<input id="field_email">`,
-		`<h1>Вход в Одноклассники</h1>`,
 	}
 	for _, page := range loginPages {
 		if !okLoginPage(page) {
 			t.Fatalf("страница входа не распознана: %q", page)
 		}
+	}
+
+	// 🚨 Заголовок «Вход в Одноклассники» встречается и в обычной разметке
+	// (модальное окно, подвал), поэтому сам по себе признаком НЕ является.
+	if okLoginPage(`<h1>Вход в Одноклассники</h1>`) {
+		t.Fatal("текстовый заголовок не должен считаться формой входа")
 	}
 
 	// 🚨 Обычная страница звонка содержит слово «login» в ссылках шапки —

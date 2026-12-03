@@ -166,25 +166,36 @@ enum OKAuthResult {
 ///
 /// 🚨 Забираем ВСЕ cookie домена ok.ru, а не фиксированную пару: у ОК нет
 /// одного «сессионного» имени, как remixsid у VK, а набор служебных cookie
-/// меняется. Обязательным считаем только JSESSIONID — по нему и решаем, что
-/// вход состоялся; остальные прикладываем, чтобы сервер увидел ту же сессию.
+/// меняется.
+///
+/// 🚨 И НЕ считаем вход состоявшимся по JSESSIONID: ОК выдаёт её АНОНИМНОМУ
+/// посетителю сразу при загрузке главной. Именно из-за этого экран закрывался
+/// мгновенно и сохранял пустую сессию, а коннект потом отвечал «войдите
+/// заново». Признак входа берём из страницы (ссылка «выйти»), а кнопка
+/// «Готово» даёт гарантированный ручной путь, не зависящий от разметки ОК.
 struct OKAuthWebView: View {
     let onResult: (OKAuthResult) -> Void
 
     @State private var harvested = false
     @State private var statusText = "Войдите в аккаунт ОК (лучше отдельный). 2FA поддерживается."
+    /// Переключатель «пользователь нажал Готово»: поднимается в SwiftUI,
+    /// читается в UIViewRepresentable и заставляет собрать cookie немедленно.
+    @State private var forceHarvest = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("Вход в ОК").font(.headline)
                 Spacer()
+                Button("Готово") { forceHarvest = true }
+                    .font(.headline)
                 Button("Отмена") { onResult(.cancelled) }
                     .font(.headline)
             }
             .padding()
 
             OKAuthWKWebView(
+                forceHarvest: forceHarvest,
                 onHarvested: { header, expiry in
                     guard !harvested else { return }
                     harvested = true
@@ -204,6 +215,8 @@ struct OKAuthWebView: View {
 
 /// WKWebView с опросом cookie-хранилища ok.ru.
 struct OKAuthWKWebView: UIViewRepresentable {
+    /// Нажатие «Готово»: собрать cookie немедленно, не дожидаясь детекта.
+    let forceHarvest: Bool
     let onHarvested: (_ cookieHeader: String, _ expiry: Date) -> Void
     let onStatus: (String) -> Void
 
@@ -225,7 +238,11 @@ struct OKAuthWKWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {}
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        if forceHarvest {
+            context.coordinator.harvestNow(reason: "Готово")
+        }
+    }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.stopPolling()
@@ -246,7 +263,7 @@ struct OKAuthWKWebView: UIViewRepresentable {
 
         func startPolling() {
             timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-                self?.tryHarvest()
+                self?.detectAndHarvest()
             }
         }
 
@@ -256,24 +273,42 @@ struct OKAuthWKWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            tryHarvest()
+            detectAndHarvest()
         }
 
-        private func tryHarvest() {
+        /// Автодетект входа по СТРАНИЦЕ, а не по cookie: ссылка «выйти»
+        /// появляется только у авторизованного пользователя, тогда как
+        /// JSESSIONID ОК выдаёт анонимному сразу — по ней экран закрывался
+        /// мгновенно и сохранял пустую сессию.
+        private func detectAndHarvest() {
+            guard !done, let webView = webView else { return }
+            let js = "document.body ? (document.body.innerHTML.indexOf('cmd=logout') >= 0 || "
+                   + "document.body.innerHTML.indexOf('logout') >= 0) : false"
+            webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self = self, !self.done else { return }
+                if let ok = result as? Bool, ok {
+                    self.harvestNow(reason: "автодетект")
+                } else {
+                    self.onStatus("Войдите в аккаунт и нажмите «Готово».")
+                }
+            }
+        }
+
+        /// Собирает ВСЕ cookie домена ok.ru и отдаёт их. Ручной путь: не
+        /// зависит от разметки ОК и работает, даже если вход не распознан.
+        func harvestNow(reason: String) {
             guard !done, let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
             store.getAllCookies { [weak self] cookies in
                 guard let self = self, !self.done else { return }
 
-                var session: HTTPCookie?
                 var relevant: [HTTPCookie] = []
                 for c in cookies {
                     let domain = c.domain.hasPrefix(".") ? c.domain : "." + c.domain
                     guard domain.hasSuffix(".ok.ru") else { continue }
                     relevant.append(c)
-                    if c.name == "JSESSIONID" { session = c }
                 }
-                guard let jsession = session, !relevant.isEmpty else {
-                    self.onStatus("Ожидаю завершения входа…")
+                guard !relevant.isEmpty else {
+                    self.onStatus("Cookie ещё не получены — дождитесь загрузки страницы.")
                     return
                 }
                 self.done = true
@@ -291,9 +326,9 @@ struct OKAuthWKWebView: UIViewRepresentable {
                 // считаем живущими 30 дней: у ОК обычная сессия длится долго,
                 // а «бессрочная» запись скрыла бы от пользователя её конец.
                 let fallback = Date().addingTimeInterval(30 * 24 * 3600)
-                let expiry = relevant.compactMap { $0.expiresDate }.min() ?? jsession.expiresDate ?? fallback
+                let expiry = relevant.compactMap { $0.expiresDate }.min() ?? fallback
 
-                self.onStatus("Вход выполнен ✓")
+                self.onStatus("Сессия сохранена (\(reason)) ✓")
                 DispatchQueue.main.async { self.onHarvested(header, expiry) }
             }
         }

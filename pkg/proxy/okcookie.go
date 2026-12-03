@@ -117,7 +117,8 @@ func okCookieSeedCred(link string) (*TURNCreds, error) {
 	landingHeaders := okCallsThenOKCallHeaders(ua)
 	landingHeaders["Cookie"] = cookie
 
-	log.Printf("okcookie: вход в звонок %s под аккаунтом (cookie %d байт)", shortOKLink(canonical), len(cookie))
+	log.Printf("okcookie: вход в звонок %s под аккаунтом (cookie %d байт, имена: %s)",
+		shortOKLink(canonical), len(cookie), okCookieNames(cookie))
 
 	// Шаг 1: лендинг. Именно здесь проявляется недействительная сессия: ОК
 	// отвечает редиректом на страницу входа или ставит новую анонимную сессию.
@@ -132,14 +133,10 @@ func okCookieSeedCred(link string) (*TURNCreds, error) {
 	if statusErr := okCallsHTTPStatusError("okcookie landing", landing.Status); statusErr != nil {
 		return nil, statusErr
 	}
-
-	// Признак страницы входа: ОК не отдаёт звонок неавторизованному, а
-	// показывает форму. Ловим по характерным маркерам, потому что статус при
-	// этом 200.
-	if okLoginPage(string(landing.Body)) {
-		okCookieFatal.Store("ОК просит войти заново")
-		return nil, fmt.Errorf("okcookie: ОК показывает страницу входа: %w", ErrOKCookieRejected)
-	}
+	// Признак страницы входа на ЛЕНДИНГЕ не проверяем: у ОК форма входа
+	// присутствует в разметке и у страницы приглашения (модальное окно), так
+	// что проверка давала ложный «войдите заново» ещё до звонка. Настоящий
+	// диагноз даёт ответ на вход в звонок ниже.
 
 	// Шаг 2: вход в звонок под сессией — перебором команд.
 	var lastPage string
@@ -167,13 +164,13 @@ func okCookieSeedCred(link string) (*TURNCreds, error) {
 		if statusErr := okCallsHTTPStatusError("okcookie join", page.Status); statusErr != nil {
 			return nil, statusErr
 		}
-		if okLoginPage(string(page.Body)) {
-			okCookieFatal.Store("ОК просит войти заново")
-			return nil, fmt.Errorf("okcookie: ОК показывает страницу входа: %w", ErrOKCookieRejected)
-		}
-
 		html := string(page.Body)
 		lastPage = html
+
+		// 🚨 Сначала ищем ДАННЫЕ ЗВОНОКА и только потом диагностируем вход:
+		// форма логина присутствует в разметке и у нормальной страницы ОК
+		// (модальное окно), поэтому обратный порядок давал ложный «войдите
+		// заново» на рабочем ответе — ровно то, что увидел пользователь.
 		if attr, found := extractHTMLAttrValue(html, "data-conversation-by-link"); found {
 			conv, convErr := decodeOKCallConversation(attr)
 			if convErr != nil {
@@ -196,6 +193,10 @@ func okCookieSeedCred(link string) (*TURNCreds, error) {
 				Addresses: addrs,
 			}, nil
 		}
+		if okLoginPage(html) {
+			okCookieFatal.Store("ОК просит войти заново")
+			return nil, fmt.Errorf("okcookie: ОК показывает страницу входа: %w", ErrOKCookieRejected)
+		}
 		log.Printf("okcookie: команда %q не дала data-conversation-by-link", cmd)
 	}
 
@@ -207,6 +208,29 @@ func okCookieSeedCred(link string) (*TURNCreds, error) {
 	okCookieFatal.Store("ОК не пустил в звонок под сессией")
 	return nil, fmt.Errorf("okcookie: вход под аккаунтом не дал кредов (страница %d байт: %s): %w",
 		len(lastPage), truncate(strings.TrimSpace(lastPage), 160), ErrOKCookieRejected)
+}
+
+// okCookieNames перечисляет ИМЕНА cookie из заголовка — без значений.
+//
+// Зачем в логе: по именам видно, пришла ли авторизованная сессия ОК или
+// анонимный набор. Сами значения — это доступ к аккаунту, и в vpn.log их быть
+// не должно ни при каких условиях.
+func okCookieNames(header string) string {
+	parts := strings.Split(header, ";")
+	names := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if i := strings.IndexByte(p, '='); i > 0 {
+			names = append(names, p[:i])
+		}
+	}
+	if len(names) == 0 {
+		return "нет"
+	}
+	return strings.Join(names, ",")
 }
 
 // okLoginPage сообщает, что ответ ОК — страница входа, а не звонок.
@@ -221,8 +245,6 @@ func okLoginPage(page string) bool {
 		`name='st.email'`,
 		`id="field_email"`,
 		`id='field_email'`,
-		"вход в одноклассники",
-		"войти в одноклассники",
 	}
 	for _, m := range markers {
 		if strings.Contains(lower, m) {

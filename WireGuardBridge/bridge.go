@@ -154,6 +154,10 @@ func decodeWrapKey(useWrap bool, hexStr string) ([]byte, error) {
 // ProxyConfig is the JSON config passed from Swift.
 type ProxyConfig struct {
 	VKLink      string   `json:"vk_link"`
+	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников) в
+	// каноническом виде, каждая — отдельный звонок со своей квотой
+	// TURN-аллокаций. Пусто = VK-режим (VKLink, как раньше).
+	OKLinks     []string `json:"ok_links,omitempty"`
 	PeerAddr    string   `json:"peer_addr"`
 	TurnServer  string   `json:"turn_server,omitempty"`
 	TurnPort    string   `json:"turn_port,omitempty"`
@@ -397,6 +401,7 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 		TurnPort:         pcfg.TurnPort,
 		TurnServers:      pcfg.TurnServers,
 		VKLink:           pcfg.VKLink,
+		OKLinks:          pcfg.OKLinks,
 		UseDTLS:          pcfg.UseDTLS,
 		UseUDP:           pcfg.UseUDP,
 		UseWrap:          pcfg.UseWrap,

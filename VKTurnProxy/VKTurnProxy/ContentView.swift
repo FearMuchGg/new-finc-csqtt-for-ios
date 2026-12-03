@@ -225,13 +225,14 @@ private struct ActiveServerControls: View {
     @AppStorage("okCallsEnabled") private var okCallsEnabled = false
     @AppStorage("okLink") private var okLink = ""
 
-    /// Первая непустая строка поля ОК-ссылок — то, что реально уйдёт в туннель.
-    private var okLinkPrimary: String { InviteLink.firstLine(okLink) }
+    /// Валидные ОК-приглашения из поля — все, а не первое. Их число и есть
+    /// число независимых квот, которые получит пул.
+    private var okLinks: [String] { InviteLink.canonicalOKList(okLink) }
 
-    /// Транспорт включён, но ссылки нет — блокирующее состояние, а не «просто
-    /// пусто»: Connect обязан не сработать, иначе вместо подсказки будет
-    /// молчаливый сбой после старта расширения.
-    private var okCallsMisconfigured: Bool { okCallsEnabled && okLinkPrimary.isEmpty }
+    /// Транспорт включён, но ни одной валидной ссылки нет — блокирующее
+    /// состояние, а не «просто пусто»: Connect обязан не сработать, иначе
+    /// вместо подсказки будет молчаливый сбой после старта расширения.
+    private var okCallsMisconfigured: Bool { okCallsEnabled && okLinks.isEmpty }
 
     /// Правдиво ли текущая сессия отражает тумблер. Смена источника кредов
     /// поднимает НОВЫЙ пул, поэтому живой туннель продолжает работать на том,
@@ -260,7 +261,7 @@ private struct ActiveServerControls: View {
         // из-за пустого VK-поля (и наоборот) — а это ровно тот перекос, из-за
         // которого кнопка молча не нажимается.
         let inviteIssue: ConfigValidation.Issue? = okCallsEnabled
-            ? ConfigValidation.okCallLink(okLinkPrimary, required: true)
+            ? ConfigValidation.okCallLinks(okLink, required: true)
             : ConfigValidation.vkLink(vkLink)
         var issues: [ConfigValidation.Issue?] = [
             inviteIssue,
@@ -345,7 +346,9 @@ private struct ActiveServerControls: View {
                 .toggleStyle(.switch)
 
                 Text(okCallsEnabled
-                     ? "TURN credentials come from a guest OK call. Add its link in Settings → OK Call Link."
+                     ? (okLinks.count > 1
+                        ? "TURN credentials come from \(okLinks.count) OK calls — one quota each. Add more in Settings → OK Call Link."
+                        : "TURN credentials come from a guest OK call. Add its link in Settings → OK Call Link.")
                      : "TURN credentials come from VK (the VK Call Link in Settings).")
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -538,8 +541,9 @@ struct SettingsView: View {
     /// приходит длинной ссылкой с метками, и в одну строку она не влезает.
     @AppStorage("okLink") private var okLink = ""
 
-    /// Первая непустая строка поля ОК-ссылок.
-    private var okLinkPrimary: String { InviteLink.firstLine(okLink) }
+    /// Валидные ОК-приглашения из поля. Их число = число независимых квот
+    /// аллокаций, которые получит пул.
+    private var okLinks: [String] { InviteLink.canonicalOKList(okLink) }
 
     // Named-server store (M2). The active server's fields are projected into the
     // flat @AppStorage keys above by ServerStore, so ContentView's connect path
@@ -704,7 +708,9 @@ struct SettingsView: View {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(okCallsEnabled
-                         ? "OK Call Link — active (one invite)"
+                         ? (okLinks.count == 1
+                            ? "OK Call Link — active, 1 invite (1 call quota)"
+                            : "OK Call Link — active, \(okLinks.count) invites (\(okLinks.count) call quotas)")
                          : "OK Call Link — used only when the OK Calls switch is on")
                         .font(.caption).foregroundColor(.secondary)
                     TextEditor(text: $okLink)
@@ -717,13 +723,13 @@ struct SettingsView: View {
                         .keyboardType(.URL)
                 }
 
-                hint(ConfigValidation.okCallLink(okLinkPrimary, required: okCallsEnabled))
+                hint(ConfigValidation.okCallLinks(okLink, required: okCallsEnabled))
 
                 Toggle("Use OK Calls for TURN credentials", isOn: $okCallsEnabled)
             } header: {
                 Text("OK Call Link (Одноклассники)")
             } footer: {
-                Text("Paste the invite you got from an OK call: https://ok.ru/joincall/<token>. Guest access, no account and no captcha. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
+                Text("Paste one invite per line: https://ok.ru/joincall/<token>. Each invite is a separate OK call with its own TURN allocation quota, so more lines mean more usable connections and survival when one call ends. Guest access — no account and no captcha. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
             }
 
             // One NavigationLink per server (stable identity) — avoids the

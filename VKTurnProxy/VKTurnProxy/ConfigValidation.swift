@@ -273,25 +273,31 @@ enum ConfigValidation {
     // includeAllNetworks=true) and is no longer user-editable, so there's
     // nothing to validate. looksLikeCIDR is still used by tunnelAddress above.
 
-    /// Приглашение ОК (гостевой вход в звонки Одноклассников).
+    /// Приглашения ОК (гостевой вход в звонки Одноклассников).
     ///
-    /// Формат — `https://ok.ru/joincall/<token>`. Проверка нарочно мягкая:
-    /// строгий разбор делает Go (parseOKCallLink), и расхождение двух парсеров
-    /// означало бы поле, которое UI считает правильным, а туннель — нет.
+    /// Формат каждого — `https://ok.ru/joincall/<token>`, по одному в строке.
+    /// Проверка нарочно мягкая: строгий разбор делает Go (parseOKCallLink), и
+    /// расхождение двух парсеров означало бы список, который UI считает
+    /// правильным, а туннель — нет.
     ///
-    /// `required` true (транспорт ОК включён) → пустое поле это .error и
-    /// Connect заблокирован. Иначе поле необязательно, и мусор в нём — только
-    /// .warning: пользователь может держать черновик, не мешая VK-режиму.
-    static func okCallLink(_ s: String, required: Bool) -> Issue? {
-        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty {
-            return required
-                ? Issue(.error, "OK call link is required while the OK transport is on.")
-                : nil
-        }
-        if InviteLink.canonicalOK(t) == nil {
+    /// `required` true (транспорт ОК включён) → отсутствие ХОТЯ БЫ ОДНОЙ
+    /// валидной ссылки это .error и Connect заблокирован. Иначе поле
+    /// необязательно, и мусор в нём — только .warning.
+    ///
+    /// 🎯 Считаются именно ВАЛИДНЫЕ строки, а не строки вообще: пул получит
+    /// только их (newOKLinkPool отбрасывает остальное), поэтому «5 строк, из
+    /// которых 4 мусор» — это одна квота, и обещать пользователю больше нельзя.
+    static func okCallLinks(_ multiline: String, required: Bool) -> Issue? {
+        let valid = InviteLink.canonicalOKList(multiline)
+        if valid.isEmpty {
+            let anyText = !multiline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !anyText {
+                return required
+                    ? Issue(.error, "At least one OK call link is required while the OK transport is on.")
+                    : nil
+            }
             return Issue(required ? .error : .warning,
-                         "Should be an OK call invite: https://ok.ru/joincall/<token>.")
+                         "No valid OK invite in the list — each line must be https://ok.ru/joincall/<token>.")
         }
         return nil
     }
@@ -351,6 +357,27 @@ enum InviteLink {
         return "https://ok.ru/joincall/" + token
     }
 
+    /// Все валидные ОК-приглашения из многострочного поля: порядок ввода
+    /// сохраняется, дубликаты и невалидные строки отбрасываются.
+    ///
+    /// 🎯 Именно этот список уходит в туннель и именно его размер определяет,
+    /// сколько независимых квот аллокаций получит пул. Оставлять в нём мусор
+    /// нельзя: Go-пул (newOKLinkPool) всё равно его выбросит, но пользователь
+    /// увидел бы «5 ссылок» там, где реально работает 1.
+    static func canonicalOKList(_ multiline: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for line in multiline.split(whereSeparator: { $0.isNewline }) {
+            let raw = String(line).trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty, let canonical = canonicalOK(raw), !seen.contains(canonical) else {
+                continue
+            }
+            seen.insert(canonical)
+            out.append(canonical)
+        }
+        return out
+    }
+
     /// Токен ОК-приглашения: URL-safe сегмент, не короче 4 символов.
     /// Копирует правило Go-стороны (isValidOKCallToken) — расхождение здесь
     /// дало бы ссылку, которую UI пропустил, а туннель отверг.
@@ -370,14 +397,5 @@ enum InviteLink {
     static func tokenForGo(_ raw: String) -> String {
         if let canonical = canonicalOK(raw) { return canonical }
         return URL(string: raw)?.lastPathComponent ?? raw
-    }
-
-    /// Первая непустая строка многострочного поля — то, что реально пойдёт
-    /// в туннель (остальные строки не используются).
-    static func firstLine(_ multiline: String) -> String {
-        multiline
-            .split(whereSeparator: { $0.isNewline })
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty } ?? ""
     }
 }

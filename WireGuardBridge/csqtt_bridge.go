@@ -85,6 +85,10 @@ type csqttConfig struct {
 	Generation string `json:"csqtt_generation"`
 
 	VKLink                  string              `json:"vk_link"`
+	// OKLinks — приглашения ОК для csqtt-пула: каждая ссылка даёт свою квоту
+	// TURN-аллокаций, слоты раскладываются по ним (pkg/proxy/oklinkpool.go).
+	// Пусто = VK-режим через VKLink.
+	OKLinks                 []string            `json:"ok_links,omitempty"`
 	NumConns                int                 `json:"num_conns"`
 	UseUDP                  bool                `json:"use_udp"`
 	InnerTrafficLog         bool                `json:"inner_traffic_log"`    // the once-a-minute inner traffic line (pkg/proxy/innertraffic.go); absent = off
@@ -562,6 +566,7 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 	ctx, cancel := context.WithCancel(context.Background())
 	pool := csqttNewPool(ctx, proxy.CredPoolConfig{
 		VKLink:      cfg.VKLink,
+		OKLinks:     cfg.OKLinks,
 		NumConns:    cfg.NumConns,
 		Cooldown:    time.Duration(cfg.CredPoolCooldownSeconds) * time.Second,
 		CachePath:   cachePath,

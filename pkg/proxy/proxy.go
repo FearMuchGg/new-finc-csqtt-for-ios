@@ -39,6 +39,13 @@ type Config struct {
 	TurnPort         string        // override TURN port (optional)
 	TurnServers      []string      // override TURN relays, host:port each, or TURNServersVK for VK's own in its place: replaces VK's addresses for EVERY credential, cached ones included (relayhealth.go)
 	VKLink           string        // VK call invite link or link ID
+	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников), когда
+	// пользователь выбрал этот транспорт тумблером. Каждая ссылка — отдельный
+	// звонок с собственной квотой TURN-аллокаций; слоты раскладываются по
+	// ссылкам, завершённый звонок выбывает, не роняя сессию (oklinkpool.go).
+	// VKLink остаётся ключом кеша и путём VK-режима, поэтому оба поля живут
+	// рядом.
+	OKLinks          []string
 	UseDTLS          bool          // true = DTLS obfuscation (default mode)
 	UseUDP           bool          // true = UDP to TURN, false = TCP
 	NumConns         int           // number of concurrent connections (default 1)
@@ -188,6 +195,11 @@ type Proxy struct {
 
 	peer   *net.UDPAddr
 	linkID string
+	// okPool — приглашения ОК, когда пользователь выбрал этот транспорт
+	// (несколько ссылок = несколько независимых квот аллокаций). nil в
+	// VK-режиме и при единственной ссылке: тогда работает прежний linkID.
+	// → oklinkpool.go.
+	okPool *okLinkPool
 
 	// Per-instance test overrides set before starting sessions. Zero uses the default.
 	dtlsHandshakeTimeout time.Duration
@@ -600,6 +612,7 @@ func NewProxy(cfg Config) *Proxy {
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	p := &Proxy{
 		linkID:            parseVKLinkID(cfg.VKLink), // fixed here, never in Start
+		okPool:            newOKLinkPool(cfg.OKLinks),
 		config:            cfg,
 		ctx:               ctx,
 		cancel:            cancel,
@@ -2412,11 +2425,28 @@ func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURN
 		// savedClientID="" preserves existing mid-session behavior — proxy.go
 		// doesn't track client_id on captcha-retry today (independent of the
 		// pre-bootstrap captcha flow which does pin client_id strictly).
-		c, err := GetVKCreds(p.linkID, solver, solvedSID, solvedKey, solvedTs, solvedAttempt, savedToken1, "")
-		if err != nil {
-			return "", nil, fmt.Errorf("get VK creds: %w", err)
+		//
+		// 🎯 Несколько приглашений ОК: слот закреплён за одной ссылкой
+		// (slot % N), фатальный отказ (звонок завершён или ссылка
+		// недействительна) переключает на следующую живую. Одна ссылка больше
+		// не останавливает пул. Переключение — в fetchWithInviteFailover,
+		// общей для этого места и CredPool.standardFetch (oklinkpool.go):
+		// два независимых цикла уже расходились в этом проекте.
+		if p.okPool != nil {
+			c, err := fetchWithInviteFailover(p.okPool, slot, func(link string) (*TURNCreds, error) {
+				return GetVKCreds(link, solver, solvedSID, solvedKey, solvedTs, solvedAttempt, savedToken1, "")
+			})
+			if err != nil {
+				return "", nil, fmt.Errorf("get VK creds: %w", err)
+			}
+			creds = c
+		} else {
+			c, err := GetVKCreds(p.linkID, solver, solvedSID, solvedKey, solvedTs, solvedAttempt, savedToken1, "")
+			if err != nil {
+				return "", nil, fmt.Errorf("get VK creds: %w", err)
+			}
+			creds = c
 		}
-		creds = c
 	} // end else (anonymous path)
 	// The credential keeps VK's own addresses — ALL of them, into the pool
 	// and the on-disk cache. The "TURN server" override is no longer baked in

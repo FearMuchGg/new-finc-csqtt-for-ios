@@ -131,32 +131,29 @@ extension TunnelConfig {
         // 🚨 ВЫБОР ИСТОЧНИКА ПРИГЛАШЕНИЙ — ЗДЕСЬ, одно место на весь коннект.
         //
         // Тумблер «OK Calls» на главном экране переключает, откуда берутся
-        // TURN-креды: включён — из гостевого входа в звонок Одноклассников
-        // (своё поле okLink), выключен — из VK (поле vkLink, как было).
+        // TURN-креды: включён — из гостевых входов в звонки Одноклассников
+        // (своё поле okLink, одна или несколько ссылок), выключен — из VK
+        // (поле vkLink, как было).
         //
         // Почему выбор здесь, а не в Go: Go различает транспорты по ВИДУ
         // ссылки (isOKCallLink), и ему безразлично, откуда она пришла. Один
         // резолвер на Swift-стороне гарантирует, что конфиг, показанный в UI,
         // и конфиг, уехавший в туннель, — это один и тот же объект.
         let okCallsEnabled = d.bool(forKey: "okCallsEnabled")
-        let okFirst = InviteLink.firstLine(d.string(forKey: "okLink") ?? "")
-        // ОК-приглашение одно: у ОК нет списка звонков, который можно
-        // разложить по строкам, как в VKAuth-режиме. Пустое поле = режим не
-        // выбран, даже если тумблер включён — иначе Connect ушёл бы в пустоту.
-        let useOKCalls = okCallsEnabled && !okFirst.isEmpty
+        // 🎯 Список, а не одна строка: каждая ОК-ссылка — отдельный звонок со
+        // своей квотой TURN-аллокаций, и пул раскладывает по ним слоты
+        // (pkg/proxy/oklinkpool.go). Невалидные строки отбрасываются здесь же,
+        // тем же правилом, что и в валидаторе настроек.
+        let okLinks = InviteLink.canonicalOKList(d.string(forKey: "okLink") ?? "")
+        // Пустой список = режим не выбран, даже если тумблер включён: иначе
+        // Connect ушёл бы в пустоту без внятной причины.
+        let useOKCalls = okCallsEnabled && !okLinks.isEmpty
 
         let vkLink = d.string(forKey: "vkLink") ?? ""
         let vkLines = vkLink.split(whereSeparator: { $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        let lines: [String]
-        if useOKCalls {
-            // Канонический вид — ключ кэша кредов: utm-метки в ссылке не
-            // должны заставлять пул ходить за кредами дважды.
-            lines = [InviteLink.canonicalOK(okFirst) ?? okFirst]
-        } else {
-            lines = vkLines
-        }
+        let lines: [String] = useOKCalls ? okLinks : vkLines
         let turnServers = parseTurnServers(s.turnServerOverride)
         // Global (Settings › Advanced), not per-server: what drives this number
         // is the network path, which follows the phone rather than the profile.
@@ -170,8 +167,9 @@ extension TunnelConfig {
             allowedIPs: "0.0.0.0/0",
             mtu: String(TunnelMTU.resolve(storedMTU)),
             mtuExplicit: storedMTU != TunnelMTU.automatic,
-            vkLink: lines.first ?? (useOKCalls ? okFirst : vkLink),
+            vkLink: lines.first ?? vkLink,
             cookieLinks: useOKCalls ? [] : lines,
+            okLinks: useOKCalls ? okLinks : [],
             peerAddress: s.peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
@@ -3062,6 +3060,10 @@ class TunnelManager: ObservableObject {
     ) -> String {
         var dict: [String: Any] = [
             "vk_link": config.vkLink,
+            // Приглашения ОК: каждая ссылка — отдельный звонок со своей
+            // квотой аллокаций. Пустой массив (или отсутствие ключа) = режим
+            // VK; мост читает поле как ok_links.
+            "ok_links": config.okLinks,
             "peer_addr": config.peerAddress,
             "use_dtls": config.useDTLS,
             "use_udp": config.useUDP,
@@ -3558,6 +3560,11 @@ struct TunnelConfig {
     var vkLink: String = ""  // primary call link (first line); anon + serverAddress
     // All call links (cookie/VKAuth mode): each adds 2 TURN relays. First == vkLink.
     var cookieLinks: [String] = []
+    // Приглашения ОК (гостевой вход в звонки Одноклассников), когда транспорт
+    // выбран тумблером. Каждая ссылка — отдельный звонок с собственной квотой
+    // TURN-аллокаций; пул раскладывает слоты по ним и выбывает по одной при
+    // завершении звонка (pkg/proxy/oklinkpool.go). Пусто = VK-режим.
+    var okLinks: [String] = []
     var peerAddress: String = ""  // vk-turn-proxy server host:port
     var useDTLS: Bool = true
     // WRAP layer: ChaCha20-XOR every UDP packet between DTLS and TURN

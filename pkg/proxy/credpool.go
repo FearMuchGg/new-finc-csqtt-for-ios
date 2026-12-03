@@ -46,6 +46,12 @@ import (
 // the same-named proxy.Config fields.
 type CredPoolConfig struct {
 	VKLink      string        // VK call invite link or bare link id, as proxy.Config.VKLink
+	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников), когда
+	// транспорт выбран пользователем. Несколько ссылок = несколько независимых
+	// квот аллокаций и живучесть при завершении одного звонка; слоты
+	// раскладываются по ссылкам (oklinkpool.go). VKLink остаётся для
+	// VK-режима и как ключ кеша, поэтому оба поля живут рядом.
+	OKLinks     []string
 	NumConns    int           // connections the pool must host; pool size = poolSizeForNumConns(NumConns)
 	Cooldown    time.Duration // post-failure skip-fetch window per slot; <=0 → the pool's default (2 min)
 	CachePath   string        // on-disk JSON cache (the app's creds-pool.json); empty disables persistence
@@ -67,6 +73,10 @@ type CredPool struct {
 	cp       *credPool
 	numConns int
 	linkID   string
+	// okPool — приглашения ОК, когда транспорт выбран пользователем; nil при
+	// одной ссылке или в VK-режиме (oklinkpool.go). Слоты раскладываются по
+	// ссылкам, мёртвые выбывают на время сессии.
+	okPool   *okLinkPool
 	relayIP  atomic.Value    // string: the host of the last allocation (NoteAllocatedAt)
 	pace     growPace        // set before Grow starts; tests shrink it
 	ctx      context.Context // the pool's own lifetime: the saver, Grow; ended by Close
@@ -98,6 +108,9 @@ func NewCredPool(ctx context.Context, cfg CredPoolConfig) *CredPool {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	p := &CredPool{numConns: cfg.NumConns, linkID: parseVKLinkID(cfg.VKLink), pace: defaultGrowPace, ctx: ctx, cancel: cancel}
+	// Пул приглашений ОК: nil при одной ссылке — тогда ниже работает прежний
+	// путь через linkID без ветвлений.
+	p.okPool = newOKLinkPool(cfg.OKLinks)
 	fetch := cfg.Fetch
 	if fetch == nil {
 		fetch = p.standardFetch(cfg)
@@ -182,6 +195,19 @@ func (p *CredPool) standardFetch(cfg CredPoolConfig) func(bool, int) (string, *T
 				return "", nil, fmt.Errorf("cookie auth: %w", cerr)
 			}
 			clearCookieAuthFatal()
+			creds = c
+		} else if p.okPool != nil {
+			// 🎯 Несколько приглашений ОК: слот закреплён за одной ссылкой
+			// (slot % N), фатальный отказ (звонок завершён) переключает на
+			// следующую живую. Одна ссылка больше не роняет весь пул.
+			// fetchWithInviteFailover — ОДНА реализация переключения на оба
+			// места получения кредов (oklinkpool.go), чтобы они не разошлись.
+			c, err := fetchWithInviteFailover(p.okPool, slot, func(link string) (*TURNCreds, error) {
+				return GetVKCreds(link, nil, "", "", 0, 0, "", "")
+			})
+			if err != nil {
+				return "", nil, fmt.Errorf("get VK creds: %w", err)
+			}
 			creds = c
 		} else {
 			c, err := GetVKCreds(p.linkID, nil, "", "", 0, 0, "", "")

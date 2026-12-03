@@ -216,6 +216,74 @@ func TestGetVKCredsOKAccountOffUsesGuest(t *testing.T) {
 	}
 }
 
+func TestOKCredsFromTurnServer(t *testing.T) {
+	resp := map[string]interface{}{
+		"turn_server": map[string]interface{}{
+			"username":   "1700000000:777",
+			"credential": "pass-1",
+			"urls":       []interface{}{"turn:192.0.2.10:19302?transport=udp", "turn:198.51.100.20:19302"},
+		},
+	}
+	creds, err := okCredsFromTurnServer(resp)
+	if err != nil {
+		t.Fatalf("okCredsFromTurnServer: %v", err)
+	}
+	if creds.Username != "1700000000:777" || creds.Password != "pass-1" {
+		t.Fatalf("креды = %+v", creds)
+	}
+	if len(creds.Addresses) != 2 || creds.Addresses[0] != "192.0.2.10:19302" {
+		t.Fatalf("адреса = %v", creds.Addresses)
+	}
+
+	// Ошибки формата: без turn_server, без кредов, без urls.
+	for name, bad := range map[string]map[string]interface{}{
+		"без turn_server": {},
+		"без кредов":      {"turn_server": map[string]interface{}{"urls": []interface{}{"turn:a:1"}}},
+		"без urls":        {"turn_server": map[string]interface{}{"username": "u", "credential": "p"}},
+	} {
+		if _, err := okCredsFromTurnServer(bad); err == nil {
+			t.Fatalf("%s: ожидалась ошибка", name)
+		}
+	}
+}
+
+func TestOKCallsAPIErrorClassification(t *testing.T) {
+	// Авторизация → «войдите заново».
+	authErr := okCallsAPIError(map[string]interface{}{
+		"error": map[string]interface{}{"error_code": float64(4), "error_msg": "session key invalid"},
+	})
+	if !errors.Is(authErr, ErrOKCookieRejected) {
+		t.Fatalf("ошибка авторизации не классифицирована как отказ сессии: %v", authErr)
+	}
+
+	// 🚨 Серверная ошибка НЕ должна требовать повторного входа: именно эта
+	// путаница и давала ложный «re-login» на рабочей сессии.
+	serverErr := okCallsAPIError(map[string]interface{}{
+		"error": map[string]interface{}{"error_code": float64(10), "error_msg": "internal server error"},
+	})
+	if serverErr == nil {
+		t.Fatal("серверная ошибка не распознана")
+	}
+	if errors.Is(serverErr, ErrOKCookieRejected) {
+		t.Fatal("серверная ошибка ошибочно объявлена отказом сессии")
+	}
+
+	// Успешный ответ ошибки не даёт.
+	if err := okCallsAPIError(map[string]interface{}{"session_key": "x"}); err != nil {
+		t.Fatalf("успешный ответ дал ошибку: %v", err)
+	}
+}
+
+func TestOKMapKeysHidesValues(t *testing.T) {
+	got := okMapKeys(map[string]interface{}{"session_key": "SECRET", "uid": "1"})
+	if strings.Contains(got, "SECRET") {
+		t.Fatalf("значение попало в лог: %q", got)
+	}
+	if !strings.Contains(got, "session_key") || !strings.Contains(got, "uid") {
+		t.Fatalf("ключи не перечислены: %q", got)
+	}
+}
+
 // fmtErrorRejected оборачивает ErrOKCookieRejected так же, как это делает
 // okCookieSeedCred (fmt.Errorf с %w) — проверяем, что errors.Is его видит.
 func fmtErrorRejected() error {

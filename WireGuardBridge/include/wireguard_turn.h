@@ -151,6 +151,11 @@ void wgSetTimezoneOffset(int offsetSeconds);
 ///        across each call's relays (~10 per relay). "" / "[]" = none.
 void wgSetVKCookieAuth(int32_t enabled, const char *cookie, const char *links_json);
 
+// Cookie-сессия Одноклассников для аккаунтного пути ОК (pkg/proxy/okcookie.go).
+// enabled=0 / cookie="" — выключить. Значение живёт только в памяти процесса
+// расширения: в providerConfiguration оно не передаётся.
+void wgSetOKCookieAuth(int32_t enabled, const char *cookie);
+
 /// Set the force-legacy-captcha diagnostic flag (Settings › Advanced ›
 /// Diagnostics) for THIS process. Call BEFORE wgProbeVKCreds in the main app.
 /// The extension does not need it — it gets the same value through

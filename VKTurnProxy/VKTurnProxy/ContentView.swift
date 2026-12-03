@@ -541,6 +541,17 @@ struct SettingsView: View {
     /// приходит длинной ссылкой с метками, и в одну строку она не влезает.
     @AppStorage("okLink") private var okLink = ""
 
+    /// Вход в аккаунт ОК для получения TURN-кредов (pkg/proxy/okcookie.go).
+    ///
+    /// Гостевой вход ОК закрыт 03.12.2026, поэтому при живом аккаунте это
+    /// единственный рабочий вариант. Тумблер ОТДЕЛЬНЫЙ от VK: у сервисов
+    /// разные cookie и разные пути в Go, и общий флаг означал бы, что вход в
+    /// один сервис случайно включает другой.
+    @AppStorage("OKAuth") private var okAuthEnabled = false
+    @State private var showOKAuthLogin = false
+    @State private var showDeleteOKCookiesConfirm = false
+    @State private var okCookieInfo: OKCookieStore.Stored? = nil
+
     /// Валидные ОК-приглашения из поля. Их число = число независимых квот
     /// аллокаций, которые получит пул.
     private var okLinks: [String] { InviteLink.canonicalOKList(okLink) }
@@ -729,7 +740,44 @@ struct SettingsView: View {
             } header: {
                 Text("OK Call Link (Одноклассники)")
             } footer: {
-                Text("Paste one invite per line: https://ok.ru/joincall/<token>. Each invite is a separate OK call with its own TURN allocation quota, so more lines mean more usable connections and survival when one call ends. Guest access — no account and no captcha. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
+                Text("Paste one invite per line: https://ok.ru/joincall/<token>. Each invite is a separate OK call with its own TURN allocation quota, so more lines mean more usable connections and survival when one call ends. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
+            }
+
+            // ── Вход в аккаунт ОК ────────────────────────────────────────────
+            //
+            // Гостевой вход ОК закрыт 03.12.2026, поэтому живой аккаунт —
+            // единственный способ получить TURN-креды через ОК. Устроено
+            // так же, как VK Account Auth выше: cookie лежат в Keychain,
+            // тумблер их НЕ удаляет, а просто перестаёт использовать.
+            Section {
+                Toggle("Use OK account (cookie) auth", isOn: $okAuthEnabled)
+
+                if okAuthEnabled {
+                    HStack {
+                        Text("Session")
+                        Spacer()
+                        Text(okCookieStatusText)
+                            .foregroundColor(okCookieStatusColor)
+                    }
+                    .font(.subheadline)
+
+                    Button {
+                        showOKAuthLogin = true
+                    } label: {
+                        Label(okCookieInfo == nil ? "Log in to OK…" : "Re-login to OK…",
+                              systemImage: "person.crop.circle.badge.checkmark")
+                    }
+
+                    if okCookieInfo != nil {
+                        Button(role: .destructive) { showDeleteOKCookiesConfirm = true } label: {
+                            Label("Delete saved OK cookies", systemImage: "trash")
+                        }
+                    }
+                }
+            } header: {
+                Text("OK Account Auth")
+            } footer: {
+                Text("Required when OK closes guest access (it did on 03.12.2026). The session is stored in the Keychain only — never in backups, never in the VPN configuration. Turning the switch off keeps the cookie. Use a spare OK account: a call that runs for days looks unlike a human.")
             }
 
             // One NavigationLink per server (stable identity) — avoids the
@@ -990,12 +1038,39 @@ struct SettingsView: View {
             Text("Removes the stored VK session cookies. You'll need to log in again to use VK account auth.")
         }
         // Keep the session-status row fresh; auto-present login on first enable.
-        .onAppear { refreshVKCookieInfo() }
+        .onAppear {
+            refreshVKCookieInfo()
+            refreshOKCookieInfo()
+        }
         .onChange(of: vkAuthEnabled) { enabled in
             // Non-destructive: do NOT clamp the stored Connections value — the cap
             // is applied to the EFFECTIVE conn count at connect (see ContentView).
             if enabled && !VKCookieStore.isValid() {
                 showVKAuthLogin = true
+            }
+        }
+        // Вход в аккаунт ОК — тот же паттерн, что у VK: успех кладёт cookie в
+        // Keychain, строка статуса переключается на Active.
+        .sheet(isPresented: $showOKAuthLogin) {
+            OKAuthWebView { result in
+                showOKAuthLogin = false
+                if case let .harvested(cookieHeader, expiry) = result {
+                    OKCookieStore.save(cookieHeader: cookieHeader, expiry: expiry)
+                    refreshOKCookieInfo()
+                }
+            }
+        }
+        .alert("Delete saved OK cookies?", isPresented: $showDeleteOKCookiesConfirm) {
+            Button("Delete", role: .destructive) { handleDeleteOKCookies() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the stored OK session cookies. You'll need to log in again to use OK account auth.")
+        }
+        .onChange(of: okAuthEnabled) { enabled in
+            // Как у VK: включили тумблер без сессии — сразу предлагаем вход,
+            // иначе коннект упадёт с «войдите заново» без объяснения.
+            if enabled && !OKCookieStore.isValid() {
+                showOKAuthLogin = true
             }
         }
         // Result alert — shared across export/import/reset success and
@@ -1146,6 +1221,33 @@ struct SettingsView: View {
         refreshVKCookieInfo()
         alertTitle = "Cookies Deleted"
         alertMessage = "Stored VK session cookies removed."
+    }
+
+    // MARK: - OK account session
+
+    private var okCookieStatusText: String {
+        guard let info = okCookieInfo else { return "Not logged in" }
+        if info.expiry <= Date() { return "Expired — re-login" }
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return "Active · expires \(f.string(from: info.expiry))"
+    }
+
+    private var okCookieStatusColor: Color {
+        guard let info = okCookieInfo else { return .orange }
+        return info.expiry <= Date() ? .orange : .green
+    }
+
+    private func refreshOKCookieInfo() {
+        okCookieInfo = OKCookieStore.load()
+    }
+
+    private func handleDeleteOKCookies() {
+        OKCookieStore.delete()
+        refreshOKCookieInfo()
+        alertTitle = "OK Cookies Deleted"
+        alertMessage = "Stored OK session cookies removed."
     }
 }
 

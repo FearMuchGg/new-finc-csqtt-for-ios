@@ -151,3 +151,151 @@ struct VKAuthWKWebView: UIViewRepresentable {
         }
     }
 }
+
+/// Итог входа в ОК.
+enum OKAuthResult {
+    /// Сессия захвачена: готовый заголовок `Cookie:` (все cookie .ok.ru) и срок.
+    case harvested(cookieHeader: String, expiry: Date)
+    case cancelled
+}
+
+/// OKAuthWebView — вход в аккаунт Одноклассников для аккаунтного пути
+/// (pkg/proxy/okcookie.go + OKCookieStore). Полный аналог VK-экрана: реальная
+/// браузерная сессия, поэтому 2FA/подтверждения работают сами, а cookie
+/// (HttpOnly) читаются из WKHTTPCookieStore, не из document.cookie.
+///
+/// 🚨 Забираем ВСЕ cookie домена ok.ru, а не фиксированную пару: у ОК нет
+/// одного «сессионного» имени, как remixsid у VK, а набор служебных cookie
+/// меняется. Обязательным считаем только JSESSIONID — по нему и решаем, что
+/// вход состоялся; остальные прикладываем, чтобы сервер увидел ту же сессию.
+struct OKAuthWebView: View {
+    let onResult: (OKAuthResult) -> Void
+
+    @State private var harvested = false
+    @State private var statusText = "Войдите в аккаунт ОК (лучше отдельный). 2FA поддерживается."
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Вход в ОК").font(.headline)
+                Spacer()
+                Button("Отмена") { onResult(.cancelled) }
+                    .font(.headline)
+            }
+            .padding()
+
+            OKAuthWKWebView(
+                onHarvested: { header, expiry in
+                    guard !harvested else { return }
+                    harvested = true
+                    onResult(.harvested(cookieHeader: header, expiry: expiry))
+                },
+                onStatus: { statusText = $0 }
+            )
+
+            Text(statusText)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(8)
+        }
+    }
+}
+
+/// WKWebView с опросом cookie-хранилища ok.ru.
+struct OKAuthWKWebView: UIViewRepresentable {
+    let onHarvested: (_ cookieHeader: String, _ expiry: Date) -> Void
+    let onStatus: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onHarvested: onHarvested, onStatus: onStatus)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        // Чистое хранилище: вход каждый раз с нуля, без старых cookie.
+        config.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        context.coordinator.webView = webView
+        if let url = URL(string: "https://ok.ru/") {
+            webView.load(URLRequest(url: url))
+        }
+        context.coordinator.startPolling()
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.stopPolling()
+    }
+
+    class Coordinator: NSObject, WKNavigationDelegate {
+        let onHarvested: (_ cookieHeader: String, _ expiry: Date) -> Void
+        let onStatus: (String) -> Void
+        weak var webView: WKWebView?
+        private var timer: Timer?
+        private var done = false
+
+        init(onHarvested: @escaping (_ cookieHeader: String, _ expiry: Date) -> Void,
+             onStatus: @escaping (String) -> Void) {
+            self.onHarvested = onHarvested
+            self.onStatus = onStatus
+        }
+
+        func startPolling() {
+            timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+                self?.tryHarvest()
+            }
+        }
+
+        func stopPolling() {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            tryHarvest()
+        }
+
+        private func tryHarvest() {
+            guard !done, let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
+            store.getAllCookies { [weak self] cookies in
+                guard let self = self, !self.done else { return }
+
+                var session: HTTPCookie?
+                var relevant: [HTTPCookie] = []
+                for c in cookies {
+                    let domain = c.domain.hasPrefix(".") ? c.domain : "." + c.domain
+                    guard domain.hasSuffix(".ok.ru") else { continue }
+                    relevant.append(c)
+                    if c.name == "JSESSIONID" { session = c }
+                }
+                guard let jsession = session, !relevant.isEmpty else {
+                    self.onStatus("Ожидаю завершения входа…")
+                    return
+                }
+                self.done = true
+                self.stopPolling()
+
+                // Порядок детерминированный (по имени): заголовок должен быть
+                // одинаковым между вызовами, иначе сервер увидит «другую
+                // сессию» при каждом сохранении.
+                let header = relevant
+                    .sorted { $0.name < $1.name }
+                    .map { "\($0.name)=\($0.value)" }
+                    .joined(separator: "; ")
+
+                // Срок — минимум из известных; сессионные cookie (без даты)
+                // считаем живущими 30 дней: у ОК обычная сессия длится долго,
+                // а «бессрочная» запись скрыла бы от пользователя её конец.
+                let fallback = Date().addingTimeInterval(30 * 24 * 3600)
+                let expiry = relevant.compactMap { $0.expiresDate }.min() ?? jsession.expiresDate ?? fallback
+
+                self.onStatus("Вход выполнен ✓")
+                DispatchQueue.main.async { self.onHarvested(header, expiry) }
+            }
+        }
+    }
+}

@@ -229,17 +229,33 @@ func isTransientNetworkError(err error) bool {
 // (the saved token1 is bound to a specific client_id, so on a captcha-retry we MUST
 // reuse the same client). When empty, the normal client_id rotation+shuffle applies.
 func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, solvedCaptchaKey string, solvedCaptchaTs, solvedCaptchaAttempt float64, savedToken1, savedClientID string) (*TURNCreds, error) {
-	// ОК-приглашение (track: гостевой вход в звонки Одноклассников).
+	// ОК-приглашение: гостевой вход (creds_okcalls.go) либо, когда включён
+	// вход в аккаунт, аккаунтный путь (okcookie.go).
 	//
-	// 🚨 ПЕРВОЙ веткой, до cookie-режима и до VK-путей, и БЕЗ fallback.
-	// Приглашение ОК — это не VK-звонок: VK-методы к нему неприменимы, а VK
-	// закрыл анонимный вход (960/9005), так что любой fallback только сожжёт
-	// время и вернёт чужую ошибку. Ошибка ОК-пути терминальна.
+	// 🚨 ПЕРВОЙ веткой, до VK-cookie и до VK-путей. Приглашение ОК — это не
+	// VK-звонок: VK-методы к нему неприменимы.
 	//
-	// Почему до cookie: cookie-режим — вход В КАКАУНТ VK ради кредов, к ОК он
-	// отношения не имеет; при включённом ОК-транспорте пользователь выбрал
-	// именно этот источник, и подменять его молча нельзя.
+	// Порядок внутри ОК: аккаунт, если он включён, иначе гость. Причина —
+	// 03.12.2026 ОК закрыл гостевой вход; аккаунт остаётся единственным
+	// рабочим. Отказ куки (ErrOKCookieRejected) терминален: повторять гостем
+	// бессмысленно, пользователю нужно войти заново. Любая ДРУГАЯ ошибка
+	// аккаунтного пути (сеть, разбор) откатывается на гостевой — вдруг сессия
+	// тут ни при чём.
 	if isOKCallLink(linkID) {
+		if okCookieAuthEnabled.Load() {
+			creds, err := okCookieCredsFunc(linkID)
+			if err == nil {
+				clearOKCookieFatal()
+				log.Printf("okcalls: успех через вход в аккаунт ОК")
+				return creds, nil
+			}
+			if errors.Is(err, ErrOKCookieRejected) {
+				setOKCookieFatal(err.Error())
+				log.Printf("okcalls: аккаунтный вход отклонён: %v", err)
+				return nil, err
+			}
+			log.Printf("okcalls: аккаунтный вход не сработал (%v) — пробую гостевой путь", err)
+		}
 		creds, err := okCallsCredsFunc(linkID)
 		if err != nil {
 			log.Printf("okcalls: путь ОК не сработал: %v", err)

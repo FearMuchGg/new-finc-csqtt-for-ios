@@ -115,6 +115,14 @@ enum VKCookieStore {
         return s.cookieHeader
     }
 
+    /// Группа доступа, разрешённая ЭТОЙ сборке (nil — процессный дефолт).
+    ///
+    /// Экспонируется для второго хранилища (OKCookieStore): два секрета должны
+    /// лежать в одной группе, иначе приложение прочтёт один и не увидит второй.
+    /// Повторять разбор подписи во втором месте нельзя — расхождения здесь
+    /// проявляются только на переподписанных сборках, то есть в поле.
+    static var sharedAccessGroup: String? { accessGroup }
+
     private static func baseQuery() -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -124,6 +132,81 @@ enum VKCookieStore {
         // Absent (not empty) when we aren't entitled to the group — see
         // `accessGroup`. An empty string here would NOT mean "default", it
         // would name a group nobody has.
+        if let group = accessGroup {
+            q[kSecAttrAccessGroup as String] = group
+        }
+        return q
+    }
+}
+
+/// OKCookieStore — то же хранилище, но для cookie-сессии Одноклассников.
+///
+/// Зачем отдельное: аккаунты VK и ОК — разные сервисы с разными cookie, и
+/// общий слот означал бы, что вход в один затирает вход в другой. Схема
+/// копирует VKCookieStore намеренно (Keychain, общая группа, AfterFirstUnlock):
+/// это тот же класс секрета, и расхождение в хранении дало бы разное поведение
+/// на переподписанных сборках.
+///
+/// Что внутри: готовый заголовок `Cookie:` со всеми cookie домена .ok.ru
+/// (нужен как минимум JSESSIONID) и срок — минимальный из всех, у кого он есть.
+enum OKCookieStore {
+    private static let service = "com.vkturnproxy.okauth"
+    private static let account = "cookie"
+
+    /// Группа та же, что у VK: обе сессии должны читаться и приложением, и
+    /// расширением. Резолвится из подписи (см. VKCookieStore.accessGroup) —
+    /// на переподписанной сборке уходит в процессный дефолт.
+    private static let accessGroup: String? = VKCookieStore.sharedAccessGroup
+
+    struct Stored: Codable {
+        let cookieHeader: String
+        let expiry: Date
+        let savedAt: Date
+    }
+
+    @discardableResult
+    static func save(cookieHeader: String, expiry: Date) -> Bool {
+        let stored = Stored(cookieHeader: cookieHeader, expiry: expiry, savedAt: Date())
+        guard let data = try? JSONEncoder().encode(stored) else { return false }
+        SecItemDelete(baseQuery() as CFDictionary)
+        var add = baseQuery()
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func load() -> Stored? {
+        var query = baseQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return try? JSONDecoder().decode(Stored.self, from: data)
+    }
+
+    @discardableResult
+    static func delete() -> Bool {
+        let status = SecItemDelete(baseQuery() as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    static func isValid(now: Date = Date()) -> Bool {
+        guard let s = load() else { return false }
+        return s.expiry > now
+    }
+
+    static func validCookieHeader(now: Date = Date()) -> String? {
+        guard let s = load(), s.expiry > now else { return nil }
+        return s.cookieHeader
+    }
+
+    private static func baseQuery() -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
         if let group = accessGroup {
             q[kSecAttrAccessGroup as String] = group
         }

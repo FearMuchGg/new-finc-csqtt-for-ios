@@ -280,6 +280,14 @@ type ProxyConfig struct {
 	// Default false → anonymous paths as before.
 	UseCookieAuth bool `json:"use_cookie_auth,omitempty"`
 
+	// UseOKCookieAuth selects the non-anonymous OK account path for OK call
+	// invites (pkg/proxy/okcookie.go). The cookie is NOT in this JSON: the
+	// extension reads it from the Keychain and pushes it via wgSetOKCookieAuth.
+	// GetVKCreds consults it only for an ok.ru/joincall link; a rejected
+	// session is terminal for that link (re-login required), any other failure
+	// falls back to the guest path.
+	UseOKCookieAuth bool `json:"use_ok_cookie_auth,omitempty"`
+
 	// UseWrapA enables the "SRTP-WRAP-A" 4th transport mode — wire-compatible
 	// with amurcanov's proxy-turn-vk-android server (see proxy.Config.UseWrapA
 	// + pkg/proxy/wrapa.go + getconf.go). The server provisions WireGuard via
@@ -358,6 +366,11 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 	// with the Keychain cookie before this, so leave that state intact.
 	if !pcfg.UseCookieAuth {
 		proxy.SetVKCookieAuth(false, "", nil)
+	}
+	// То же для аккаунтного пути ОК: расширение — переиспользуемый процесс,
+	// и состояние от предыдущего коннекта не должно пережить смену режима.
+	if !pcfg.UseOKCookieAuth {
+		proxy.SetOKCookieAuth(false, "")
 	}
 
 	// Seeded TURN creds from main app's pre-bootstrap captcha flow (optional).
@@ -1050,6 +1063,19 @@ func wgSetVKCookieAuth(enabled C.int32_t, cookie *C.char, linksJSON *C.char) {
 		_ = json.Unmarshal([]byte(lj), &links)
 	}
 	proxy.SetVKCookieAuth(enabled != 0, C.GoString(cookie), links)
+}
+
+// wgSetOKCookieAuth — cookie-сессия Одноклассников для аккаунтного пути
+// (pkg/proxy/okcookie.go). Ссылки здесь не нужны: ОК-приглашение
+// самоописательно (ok.ru/joincall/…), и пул получает их через ok_links.
+//
+// enabled=0 / cookie="" — выключить и забыть сессию. Cookie не попадает в
+// providerConfiguration: расширение читает её из Keychain и вызывает эту
+// функцию при каждом старте туннеля.
+//
+//export wgSetOKCookieAuth
+func wgSetOKCookieAuth(enabled C.int32_t, cookie *C.char) {
+	proxy.SetOKCookieAuth(enabled != 0, C.GoString(cookie))
 }
 
 // Sets the force-legacy-captcha diagnostic flag for THIS process. Call it in the

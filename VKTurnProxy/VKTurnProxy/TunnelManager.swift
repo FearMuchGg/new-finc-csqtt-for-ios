@@ -198,6 +198,10 @@ extension TunnelConfig {
             // открыло бы окно логина перед коннектом — шаг, который в этом
             // режиме не может ничего дать.
             useCookieAuth: !useOKCalls && d.bool(forKey: "VKAuth"),
+            // ОК-аккаунт: только когда транспорт ОК реально выбран (есть
+            // ссылки) и тумблер включён. Иначе оставляем false — расширение
+            // сбросит состояние и не будет пытаться.
+            useOKCookieAuth: useOKCalls && d.bool(forKey: "OKAuth"),
             numConnections: s.numConnections,
             credPoolCooldownSeconds: s.credPoolCooldownSeconds,
             turnServerOverrides: turnServers,
@@ -683,6 +687,20 @@ class TunnelManager: ObservableObject {
                 // Reset any stale cookie state in the main-app Go runtime so the
                 // anonymous probe below isn't accidentally gated on it.
                 wgSetVKCookieAuth(0, "", "[]")
+
+                // ОК-аккаунт: сессия из Keychain — в Go-рантайм приложения,
+                // чтобы предварительная проба кредов шла под аккаунтом.
+                // Пусто/просрочено → выключаем и пусть проба честно упадёт с
+                // «войдите заново», а не тихо уйдёт гостем.
+                if config.useOKCookieAuth, let okCookie = OKCookieStore.validCookieHeader() {
+                    okCookie.withCString { cptr in wgSetOKCookieAuth(1, cptr) }
+                    SharedLogger.shared.log("[AppDebug] OKAuth: сессия ОК передана в Go (\(okCookie.count) байт)")
+                } else {
+                    wgSetOKCookieAuth(0, "")
+                    if config.useOKCookieAuth {
+                        SharedLogger.shared.log("[AppDebug] OKAuth: тумблер включён, но действительной сессии нет")
+                    }
+                }
 
             // Cache fast-path: the extension persists every successfully-
             // fetched VK cred to creds-pool.json in the App Group container
@@ -3064,6 +3082,11 @@ class TunnelManager: ObservableObject {
             // квотой аллокаций. Пустой массив (или отсутствие ключа) = режим
             // VK; мост читает поле как ok_links.
             "ok_links": config.okLinks,
+            // Включён ли вход в аккаунт ОК. Сама cookie сюда НЕ кладётся:
+            // расширение читает её из Keychain (OKCookieStore) и передаёт
+            // через wgSetOKCookieAuth, чтобы секрет не попал в
+            // providerConfiguration.
+            "use_ok_cookie_auth": config.useOKCookieAuth,
             "peer_addr": config.peerAddress,
             "use_dtls": config.useDTLS,
             "use_udp": config.useUDP,
@@ -3667,6 +3690,12 @@ struct TunnelConfig {
     // anonymous fallback). The cookie itself lives in the Keychain
     // (VKCookieStore); this flag flows to Go via proxy_config use_cookie_auth.
     var useCookieAuth: Bool = false
+    // OKAuth: когда true, ОК-приглашение обслуживается входом в аккаунт
+    // (pkg/proxy/okcookie.go). Cookie живёт в Keychain (OKCookieStore) и
+    // НЕ едет в providerConfiguration: расширение читает её само. Признак
+    // имеет смысл только вместе с okLinks — без ОК-ссылок он ничего не
+    // включает.
+    var useOKCookieAuth: Bool = false
     var numConnections: Int = 30 // configurable from Settings; VK allows ~10 simultaneous TURN allocations per cred set, so 30 conns spreads over ceil(N/10) = 3 cred sets plus a "+1 reserve" (4 total slots). 30 strikes a useful balance: enough parallelism for high-throughput single sessions, few enough to avoid overwhelming VK's per-IP rate-limit on cred refresh.
     // Per-slot cooldown after a failed fetch (typically captcha required).
     // Slot stays in cooldown for this long before being eligible to retry.

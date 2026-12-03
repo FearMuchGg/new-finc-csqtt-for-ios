@@ -590,6 +590,22 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
+        // ── OKAuth: то же для аккаунтного пути ОК ──────────────────────────
+        // Cookie не в proxy_config: читается из общего Keychain и живёт
+        // только в памяти расширения. Процесс переиспользуется между
+        // коннектами, поэтому выключенный режим обязан СБРОСИТЬ состояние,
+        // а не оставить сессию от предыдущего подключения.
+        let useOKCookieAuth = (config["use_ok_cookie_auth"] as? Bool) ?? false
+        if useOKCookieAuth, let okCookie = OKCookieStore.validCookieHeader() {
+            okCookie.withCString { cptr in wgSetOKCookieAuth(1, cptr) }
+            logMsg("OKAuth: pushed Keychain session to Go runtime (\(okCookie.count) bytes)")
+        } else {
+            "".withCString { cptr in wgSetOKCookieAuth(0, cptr) }
+            if useOKCookieAuth {
+                logMsg("OKAuth: enabled but no valid OK session in Keychain — OK invites will fail (re-login needed)")
+            }
+        }
+
         logMsg((isCSQTT ? "csqttStart" : "wgStartVKBootstrap") + ": launching bootstrap goroutine...")
         let (started, code) = TunnelBackend.start(csqtt: isCSQTT, proxyConfigJSON: proxyConfigJSON)
         guard let backend = started else {

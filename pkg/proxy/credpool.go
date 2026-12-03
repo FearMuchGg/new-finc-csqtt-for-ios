@@ -139,7 +139,19 @@ func (p *CredPool) Close() {
 
 // parseVKLinkID is Proxy.Start's link parsing: the id after "join/", cut at
 // the first "/", "?" or "#".
+//
+// ОК-приглашение (https://ok.ru/joincall/<token>) остаётся ЦЕЛИКОМ: для него
+// токен без хоста бессмысленен, а вид ссылки — единственное, что отличает ОК-
+// путь от VK. Всему остальному же VK-ссылка уже поступила в чужом виде, и
+// оба направления диспетчеризуются в GetVKCreds по isOKCallLink.
 func parseVKLinkID(link string) string {
+	if isOKCallLink(link) {
+		canonical, _, ok := normalizeOKCallLink(link)
+		if ok {
+			return canonical
+		}
+		return link
+	}
 	id := link
 	if strings.Contains(id, "join/") {
 		parts := strings.Split(id, "join/")

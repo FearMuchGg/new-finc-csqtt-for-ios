@@ -139,6 +139,12 @@ enum BackupManager {
         // nobody can rely on mid-investigation.
         let fastTicks = (d.object(forKey: "memstatsFastTicks") as? Bool) ?? false
         let innerTraffic = (d.object(forKey: "innerTrafficLog") as? Bool) ?? false
+        // ОК-транспорт: ссылка и флаг источника. Оба кругосветные — без
+        // экспорта восстановление на новом устройстве откатило бы пользователя
+        // на VK-путь, который закрыт, и он получил бы «ничего не работает» на
+        // ровном месте.
+        let okLink = d.string(forKey: "okLink") ?? ""
+        let okCallsEnabled = (d.object(forKey: "okCallsEnabled") as? Bool) ?? false
         // The uplink pacer. Exported as the RATE, snapped the same way the tunnel
         // snaps it, so a backup can never describe a rate the app does not offer.
         let paceKiB = UplinkPace.stored(in: d)
@@ -168,7 +174,11 @@ enum BackupManager {
             liveActivityEnabled: liveActivity,
             liveActivityCompactClock: liveActivityClock,
             uplinkPaceKiB: paceKiB,
-            tunnelMTU: mtu
+            tunnelMTU: mtu,
+            // ОК-транспорт — последними: порядок обязан совпадать с
+            // объявлением в AppSettings (синтезированный memberwise init).
+            okLink: okLink,
+            okCallsEnabled: okCallsEnabled
         )
 
         var turnPool: CredCacheFile? = nil
@@ -286,6 +296,11 @@ enum BackupManager {
         if let v = s.memstatsFastTicks { d.set(v, forKey: "memstatsFastTicks") }
         if let v = s.innerTrafficLog { d.set(v, forKey: "innerTrafficLog") }
         if let v = s.vkAuth { d.set(v, forKey: "VKAuth") }
+        // ОК-транспорт: ссылка и тумблер — независимая пара от VK. Пишутся
+        // только когда есть в бэкапе (nil-preserve), чтобы старый бэкап не
+        // стёр уже настроенный ОК-режим.
+        if let v = s.okLink { d.set(stripControlChars(v), forKey: "okLink") }
+        if let v = s.okCallsEnabled { d.set(v, forKey: "okCallsEnabled") }
         if let v = s.liveActivityEnabled { d.set(v, forKey: "liveActivityEnabled") }
         if let v = s.liveActivityCompactClock { d.set(v, forKey: "liveActivityCompactClock") }
         // Clamped on the way in: a hand-edited backup is an untrusted source,

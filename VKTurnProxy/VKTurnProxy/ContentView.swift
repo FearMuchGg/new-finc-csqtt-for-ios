@@ -211,6 +211,36 @@ private struct ActiveServerControls: View {
     /// host it re-renders the NavigationView on every write.
     @AppStorage("vkLink") private var vkLink = ""
 
+    /// Источник TURN-кредов — тумблер на этом (главном) экране.
+    ///
+    /// 🚨 Это НЕ выбор сервера и не режим транспорта данных: сервер, порт,
+    /// шифрование и WRAP остаются прежними. Меняется только то, ОТКУДА берётся
+    /// пара username/password для TURN-аллокации: у VK (поле vkLink) или у
+    /// гостевого входа в звонок Одноклассников (поле okLink). Ровно поэтому оба
+    /// поля живут отдельно и не перезаписывают друг друга.
+    ///
+    /// 🚨 Читаются ЗДЕСЬ ЖЕ, в этом дочернем view: `@AppStorage` на хосте
+    /// подписывает его на каждую запись и пересобирает NavigationView, что
+    /// сбрасывало бы всё, что открыто поверх (build 177, GitHub #65).
+    @AppStorage("okCallsEnabled") private var okCallsEnabled = false
+    @AppStorage("okLink") private var okLink = ""
+
+    /// Первая непустая строка поля ОК-ссылок — то, что реально уйдёт в туннель.
+    private var okLinkPrimary: String { InviteLink.firstLine(okLink) }
+
+    /// Транспорт включён, но ссылки нет — блокирующее состояние, а не «просто
+    /// пусто»: Connect обязан не сработать, иначе вместо подсказки будет
+    /// молчаливый сбой после старта расширения.
+    private var okCallsMisconfigured: Bool { okCallsEnabled && okLinkPrimary.isEmpty }
+
+    /// Правдиво ли текущая сессия отражает тумблер. Смена источника кредов
+    /// поднимает НОВЫЙ пул, поэтому живой туннель продолжает работать на том,
+    /// с которым стартовал, — и об этом надо сказать, а не перезапускать его
+    /// молча (ровно тот же принцип, что у DIRECT).
+    private var transportSwitchNeedsReconnect: Bool {
+        tunnel.status == .connected || tunnel.status == .connecting
+    }
+
     /// First BLOCKING (.error) validation issue for the ACTIVE server mode, or
     /// nil if the config is good enough to attempt a connection. Gates the
     /// Connect button — a malformed required field would otherwise just fail
@@ -225,8 +255,15 @@ private struct ActiveServerControls: View {
         // during Settings, which is what caused the NavigationView pop on iOS
         // 26). vkLink is global.
         let s = store.activeServer
+        // Приглашение проверяется по ТОМУ полю, которое реально уйдёт в
+        // туннель. Иначе тумблер на ОК оставлял бы Connect заблокированным
+        // из-за пустого VK-поля (и наоборот) — а это ровно тот перекос, из-за
+        // которого кнопка молча не нажимается.
+        let inviteIssue: ConfigValidation.Issue? = okCallsEnabled
+            ? ConfigValidation.okCallLink(okLinkPrimary, required: true)
+            : ConfigValidation.vkLink(vkLink)
         var issues: [ConfigValidation.Issue?] = [
-            ConfigValidation.vkLink(vkLink),
+            inviteIssue,
             ConfigValidation.peerAddress(s.peerAddress),
             ConfigValidation.turnOverride(s.turnServerOverride),
         ]
@@ -295,6 +332,45 @@ private struct ActiveServerControls: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
             }
+
+            // ── Источник TURN-кредов ─────────────────────────────────────────
+            // Включён — гостевой вход в звонки Одноклассников (ok.ru/joincall),
+            // выключен — VK, как было. Поле каждого источника своё, поэтому
+            // переключение ничего не теряет.
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(isOn: $okCallsEnabled) {
+                    Text("OK Calls (Одноклассники)")
+                        .font(.subheadline)
+                }
+                .toggleStyle(.switch)
+
+                Text(okCallsEnabled
+                     ? "TURN credentials come from a guest OK call. Add its link in Settings → OK Call Link."
+                     : "TURN credentials come from VK (the VK Call Link in Settings).")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                // Включили, а ссылки нет: сказать ДО нажатия Connect, а не
+                // после тихого отказа расширения.
+                if okCallsMisconfigured {
+                    Text("No OK link yet — open Settings → OK Call Link and paste an ok.ru/joincall/… invite.")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Туннель поднят на прежнем источнике: честно предупредить,
+                // а не рвать соединение самовольно.
+                if transportSwitchNeedsReconnect {
+                    Text("Reconnect to switch the credential source for the running tunnel.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if let error = tunnel.errorMessage {
                 Text(error)
@@ -448,6 +524,23 @@ struct SettingsView: View {
     // the cookies.
     @AppStorage("VKAuth") private var vkAuthEnabled = false
 
+    /// Второй источник приглашений — гостевой вход в звонки Одноклассников.
+    ///
+    /// 🚨 ОТДЕЛЬНОЕ поле, а не «то же самое, но другое содержимое»: VK-ссылка и
+    /// ОК-ссылка имеют разный формат и обслуживаются разными путями в Go.
+    /// Совмещение в одном поле означало бы, что переключение тумблера затирает
+    /// чужую ссылку — и вернуться назад без повторного копирования нельзя.
+    /// Так же и флаг тумблера читается здесь, чтобы подписать, какое из двух
+    /// полей сейчас работает.
+    @AppStorage("okCallsEnabled") private var okCallsEnabled = false
+
+    /// Собственно поле ОК-ссылок. Многострочное, как и VK-поле: приглашение
+    /// приходит длинной ссылкой с метками, и в одну строку она не влезает.
+    @AppStorage("okLink") private var okLink = ""
+
+    /// Первая непустая строка поля ОК-ссылок.
+    private var okLinkPrimary: String { InviteLink.firstLine(okLink) }
+
     // Named-server store (M2). The active server's fields are projected into the
     // flat @AppStorage keys above by ServerStore, so ContentView's connect path
     // stays unchanged. This view now edits only the GLOBAL vkLink/VKAuth here;
@@ -597,6 +690,40 @@ struct SettingsView: View {
                 Text("Creates a new VK call FROM YOUR VK ACCOUNT and puts its link at the top of the field above. This is not anonymous: the call belongs to the account you confirm on the next screen, so a burner is recommended. Created from the saved VK login; the cookie-auth toggle below may stay off.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+            }
+
+            // ── Второй источник приглашений: звонки Одноклассников ───────────
+            //
+            // Зачем: VK закрыл анонимный вход в звонки (коды 960/9005), и путь
+            // через VK-API отвечает отказом на любой client_id. Гостевой вход в
+            // звонок ОК отдаёт те же TURN-креды из той же инфраструктуры
+            // (okcdn.ru), только без аккаунта и без капчи.
+            //
+            // 🚨 Поле НЕ дублирует VK-поле и не перезаписывает его: формат и
+            // путь обработки разные, а переключение тумблера ничего не теряет.
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(okCallsEnabled
+                         ? "OK Call Link — active (one invite)"
+                         : "OK Call Link — used only when the OK Calls switch is on")
+                        .font(.caption).foregroundColor(.secondary)
+                    TextEditor(text: $okLink)
+                        .frame(minHeight: 70)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        // Приглашения приходят как ссылки на телефоне —
+                        // клавиатура с автозаменой калечит токен (дефис в
+                        // «тире», точки в конце предложения).
+                        .keyboardType(.URL)
+                }
+
+                hint(ConfigValidation.okCallLink(okLinkPrimary, required: okCallsEnabled))
+
+                Toggle("Use OK Calls for TURN credentials", isOn: $okCallsEnabled)
+            } header: {
+                Text("OK Call Link (Одноклассники)")
+            } footer: {
+                Text("Paste the invite you got from an OK call: https://ok.ru/joincall/<token>. Guest access, no account and no captcha. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
             }
 
             // One NavigationLink per server (stable identity) — avoids the

@@ -272,4 +272,112 @@ enum ConfigValidation {
     // pinned to 0.0.0.0/0 (WireGuard cryptokey routing must be full under
     // includeAllNetworks=true) and is no longer user-editable, so there's
     // nothing to validate. looksLikeCIDR is still used by tunnelAddress above.
+
+    /// Приглашение ОК (гостевой вход в звонки Одноклассников).
+    ///
+    /// Формат — `https://ok.ru/joincall/<token>`. Проверка нарочно мягкая:
+    /// строгий разбор делает Go (parseOKCallLink), и расхождение двух парсеров
+    /// означало бы поле, которое UI считает правильным, а туннель — нет.
+    ///
+    /// `required` true (транспорт ОК включён) → пустое поле это .error и
+    /// Connect заблокирован. Иначе поле необязательно, и мусор в нём — только
+    /// .warning: пользователь может держать черновик, не мешая VK-режиму.
+    static func okCallLink(_ s: String, required: Bool) -> Issue? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty {
+            return required
+                ? Issue(.error, "OK call link is required while the OK transport is on.")
+                : nil
+        }
+        if InviteLink.canonicalOK(t) == nil {
+            return Issue(required ? .error : .warning,
+                         "Should be an OK call invite: https://ok.ru/joincall/<token>.")
+        }
+        return nil
+    }
+}
+
+/// Приглашение в звонок — VK-хеш или полная ОК-ссылка.
+///
+/// Один резолвер на весь Swift-слой: и главный экран, и настройки, и
+/// TunnelManager спрашивают здесь, а не каждый по-своему. Уже был случай, когда
+/// две реализации одного правила разошлись (stripVkUrl vs серверное
+/// представление), и цена — соединение по конфигу, который UI считал валидным.
+enum InviteLink {
+    /// Хосты ОК, которые принимает Go-сторона (creds_okcalls.go: parseOKCallLink).
+    private static let okHosts: Set<String> = ["ok.ru", "www.ok.ru", "m.ok.ru"]
+    private static let okPathSegment = "/joincall/"
+
+    /// Канонический вид ОК-ссылки (`https://ok.ru/joincall/<token>`) или nil,
+    /// если строка не является приглашением ОК.
+    ///
+    /// Нормализация нужна как ключ кэша кредов: две ссылки, отличающиеся
+    /// utm-метками, должны дать один и тот же ключ, иначе пул сходит за
+    /// кредами дважды.
+    static func canonicalOK(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'"))
+        guard !s.isEmpty else { return nil }
+
+        // Схема — только http/https; без схемы считаем, что строка с хоста.
+        //
+        // 🚨 Индекс берётся из `s`, а не из его lowercased-копии: String.Index
+        // привязан к КОНКРЕТНОЙ строке, и индекс одной строки, применённый к
+        // другой, — неопределённое поведение (на практике падение). Регистр
+        // снимается уже с выделенной подстроки.
+        if let r = s.range(of: "://", options: .caseInsensitive) {
+            let scheme = String(s[s.startIndex..<r.lowerBound]).lowercased()
+            guard scheme == "http" || scheme == "https" else { return nil }
+            s = String(s[r.upperBound...])
+        }
+
+        guard let hostEnd = s.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) else {
+            return nil
+        }
+        var host = String(s[s.startIndex..<hostEnd]).lowercased()
+        if let at = host.lastIndex(of: "@") { host = String(host[host.index(after: at)...]) }
+        if let colon = host.firstIndex(of: ":") { host = String(host[..<colon]) }
+        if host.hasSuffix(".") { host.removeLast() }
+        guard okHosts.contains(host) else { return nil }
+
+        let rest = String(s[hostEnd...])
+        guard rest.lowercased().hasPrefix(okPathSegment) else { return nil }
+        var token = String(rest.dropFirst(okPathSegment.count))
+        if let cut = token.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            token = String(token[..<cut])
+        }
+        token = token.trimmingCharacters(in: .whitespaces)
+        guard isValidToken(token) else { return nil }
+        return "https://ok.ru/joincall/" + token
+    }
+
+    /// Токен ОК-приглашения: URL-safe сегмент, не короче 4 символов.
+    /// Копирует правило Go-стороны (isValidOKCallToken) — расхождение здесь
+    /// дало бы ссылку, которую UI пропустил, а туннель отверг.
+    private static func isValidToken(_ token: String) -> Bool {
+        guard (4...512).contains(token.count) else { return false }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~=")
+        return token.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    /// То, что уходит в Go как «ссылка звонка».
+    ///
+    /// 🚨 Для ОК — ВСЯ ссылка, для VK — последний сегмент. Это не симметрия
+    /// ради симметрии: Go различает транспорты именно по виду ссылки
+    /// (isOKCallLink), а токен ОК без хоста неотличим от VK-хеша — и запрос
+    /// ушёл бы к закрытому анонимному VK-API.
+    static func tokenForGo(_ raw: String) -> String {
+        if let canonical = canonicalOK(raw) { return canonical }
+        return URL(string: raw)?.lastPathComponent ?? raw
+    }
+
+    /// Первая непустая строка многострочного поля — то, что реально пойдёт
+    /// в туннель (остальные строки не используются).
+    static func firstLine(_ multiline: String) -> String {
+        multiline
+            .split(whereSeparator: { $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? ""
+    }
 }

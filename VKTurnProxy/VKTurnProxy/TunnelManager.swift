@@ -128,10 +128,35 @@ extension TunnelConfig {
     /// vkLink / VKAuth / forceLegacyCaptcha are GLOBAL, not per-server.
     static func make(for s: ServerProfile) -> TunnelConfig {
         let d = UserDefaults.standard
+        // 🚨 ВЫБОР ИСТОЧНИКА ПРИГЛАШЕНИЙ — ЗДЕСЬ, одно место на весь коннект.
+        //
+        // Тумблер «OK Calls» на главном экране переключает, откуда берутся
+        // TURN-креды: включён — из гостевого входа в звонок Одноклассников
+        // (своё поле okLink), выключен — из VK (поле vkLink, как было).
+        //
+        // Почему выбор здесь, а не в Go: Go различает транспорты по ВИДУ
+        // ссылки (isOKCallLink), и ему безразлично, откуда она пришла. Один
+        // резолвер на Swift-стороне гарантирует, что конфиг, показанный в UI,
+        // и конфиг, уехавший в туннель, — это один и тот же объект.
+        let okCallsEnabled = d.bool(forKey: "okCallsEnabled")
+        let okFirst = InviteLink.firstLine(d.string(forKey: "okLink") ?? "")
+        // ОК-приглашение одно: у ОК нет списка звонков, который можно
+        // разложить по строкам, как в VKAuth-режиме. Пустое поле = режим не
+        // выбран, даже если тумблер включён — иначе Connect ушёл бы в пустоту.
+        let useOKCalls = okCallsEnabled && !okFirst.isEmpty
+
         let vkLink = d.string(forKey: "vkLink") ?? ""
-        let lines = vkLink.split(whereSeparator: { $0.isNewline })
+        let vkLines = vkLink.split(whereSeparator: { $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+        let lines: [String]
+        if useOKCalls {
+            // Канонический вид — ключ кэша кредов: utm-метки в ссылке не
+            // должны заставлять пул ходить за кредами дважды.
+            lines = [InviteLink.canonicalOK(okFirst) ?? okFirst]
+        } else {
+            lines = vkLines
+        }
         let turnServers = parseTurnServers(s.turnServerOverride)
         // Global (Settings › Advanced), not per-server: what drives this number
         // is the network path, which follows the phone rather than the profile.
@@ -145,8 +170,8 @@ extension TunnelConfig {
             allowedIPs: "0.0.0.0/0",
             mtu: String(TunnelMTU.resolve(storedMTU)),
             mtuExplicit: storedMTU != TunnelMTU.automatic,
-            vkLink: lines.first ?? vkLink,
-            cookieLinks: lines,
+            vkLink: lines.first ?? (useOKCalls ? okFirst : vkLink),
+            cookieLinks: useOKCalls ? [] : lines,
             peerAddress: s.peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
@@ -170,7 +195,11 @@ extension TunnelConfig {
             memstatsFastTicks: d.bool(forKey: "memstatsFastTicks"),
             innerTrafficLog: d.bool(forKey: "innerTrafficLog"),
             uplinkPaceKiB: UplinkPace.stored(in: d),
-            useCookieAuth: d.bool(forKey: "VKAuth"),
+            // 🚫 ОК-транспорт исключает cookie-режим: это вход В АККАУНТ VK ради
+            // кредов, а ОК отдаёт их гостю. С включённым флагом приложение
+            // открыло бы окно логина перед коннектом — шаг, который в этом
+            // режиме не может ничего дать.
+            useCookieAuth: !useOKCalls && d.bool(forKey: "VKAuth"),
             numConnections: s.numConnections,
             credPoolCooldownSeconds: s.credPoolCooldownSeconds,
             turnServerOverrides: turnServers,
@@ -556,7 +585,7 @@ class TunnelManager: ObservableObject {
             // extension to seed credPool slot 0, so the first conn comes up
             // immediately without another VK round-trip.
             // ----------------------------------------------------------------
-            let linkID = URL(string: config.vkLink)?.lastPathComponent ?? ""
+            let linkID = InviteLink.tokenForGo(config.vkLink)
             let hostIPsJSONStr: String = {
                 if !vkHostIPs.isEmpty,
                    let data = try? JSONSerialization.data(withJSONObject: vkHostIPs),
@@ -859,7 +888,7 @@ class TunnelManager: ObservableObject {
     }
 
     private func probeFreshCredWithoutUI(config: TunnelConfig) async -> UIlessProbe {
-        let linkID = URL(string: config.vkLink)?.lastPathComponent ?? ""
+        let linkID = InviteLink.tokenForGo(config.vkLink)
 
         if config.useCookieAuth {
             guard let cookieHeader = VKCookieStore.validCookieHeader() else {

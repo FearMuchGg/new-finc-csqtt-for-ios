@@ -229,6 +229,26 @@ func isTransientNetworkError(err error) bool {
 // (the saved token1 is bound to a specific client_id, so on a captcha-retry we MUST
 // reuse the same client). When empty, the normal client_id rotation+shuffle applies.
 func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, solvedCaptchaKey string, solvedCaptchaTs, solvedCaptchaAttempt float64, savedToken1, savedClientID string) (*TURNCreds, error) {
+	// ОК-приглашение (track: гостевой вход в звонки Одноклассников).
+	//
+	// 🚨 ПЕРВОЙ веткой, до cookie-режима и до VK-путей, и БЕЗ fallback.
+	// Приглашение ОК — это не VK-звонок: VK-методы к нему неприменимы, а VK
+	// закрыл анонимный вход (960/9005), так что любой fallback только сожжёт
+	// время и вернёт чужую ошибку. Ошибка ОК-пути терминальна.
+	//
+	// Почему до cookie: cookie-режим — вход В КАКАУНТ VK ради кредов, к ОК он
+	// отношения не имеет; при включённом ОК-транспорте пользователь выбрал
+	// именно этот источник, и подменять его молча нельзя.
+	if isOKCallLink(linkID) {
+		creds, err := okCallsCredsFunc(linkID)
+		if err != nil {
+			log.Printf("okcalls: путь ОК не сработал: %v", err)
+			return nil, err
+		}
+		log.Printf("okcalls: успех через гостевой вход в звонок ОК")
+		return creds, nil
+	}
+
 	// Non-anonymous cookie (logged-in / "VKAuth") path. When the user enables
 	// cookie auth in Settings, this is the ONLY path — there is NO fallback to
 	// the anonymous VK Calls / legacy paths (the whole point is to keep working

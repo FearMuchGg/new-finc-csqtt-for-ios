@@ -21,6 +21,8 @@ struct SubscriptionsView: View {
     @State private var connections: Int? = nil
     @State private var busy = false
     @State private var error: String?
+    /// Итог «Обновить подписку»: что сделано и до какого времени креды.
+    @State private var info: String?
 
     /// The offered values. Dense at the low end (where a phone actually lives)
     /// and stopping at TunnelConfig.anonConnCap, so no menu entry can promise a
@@ -96,6 +98,18 @@ struct SubscriptionsView: View {
                         } label: {
                             Label(busy ? "Requesting…" : "Request credentials",
                                   systemImage: "key.horizontal")
+                        }
+                        .disabled(busy)
+
+                        // «Обновить подписку» — не то же самое, что «запросить
+                        // креды»: список серверов обновляется всегда, а креды
+                        // только если истекли (иначе тратится квота и
+                        // создаётся лишний звонок).
+                        Button {
+                            Task { await refreshTurnplus(sub) }
+                        } label: {
+                            Label(busy ? "Updating…" : "Update subscription",
+                                  systemImage: "arrow.triangle.2.circlepath")
                         }
                         .disabled(busy)
 
@@ -245,6 +259,14 @@ struct SubscriptionsView: View {
                     }
                 }
 
+                if let info {
+                    Section {
+                        Text(info)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section {
                     Button {
                         Task { await addSubscription() }
@@ -319,5 +341,14 @@ struct SubscriptionsView: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
+    }
+
+    /// «Обновить подписку»: серверы — всегда, креды — по состоянию.
+    @MainActor
+    private func refreshTurnplus(_ sub: Subscription) async {
+        busy = true
+        error = nil
+        defer { busy = false }
+        info = await store.refreshTurnplus(forceCreds: false)
     }
 }

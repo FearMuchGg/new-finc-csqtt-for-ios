@@ -1,0 +1,19 @@
+﻿ios: TURNPLUS creds — join link in cache, single subscription, refresh rules
+
+- TurnplusCred gains `join` (the OK call link). It is filled only by the VK
+  Teams fallback, which returns join_link together with turn_server; the
+  minter hands out ready credentials without a link. It lives with the creds
+  because it lives and dies with the call: while the call is alive the same
+  link can be re-used to re-mint; when it ends a new call is created.
+- One TURNPLUS subscription only: SubscriptionStore.add refuses a second
+  one (two would fight over the single shared credentials cache).
+- Refresh rules (the question "what does Update subscription actually do"):
+  servers ALWAYS, credentials only when expired/absent or explicitly forced.
+  Re-minting fresh creds would burn quota and create a call for nothing.
+  A separate "Request credentials" button forces the mint.
+- ServerProfile.useSubscriptionCreds: a per-server switch that pulls the
+  shared TURNPLUS credentials regardless of the main switch. Persisted with
+  the rest of the profile; absent in old saves means "own data".
+- TunnelConfig.make honours the per-server switch in addition to the global
+  one, so a manually added server can sit on subscription credentials while
+  the rest of the config stays on own data.

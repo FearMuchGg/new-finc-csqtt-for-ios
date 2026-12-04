@@ -56,6 +56,12 @@ final class SubscriptionStore: ObservableObject {
 
         var sub = Subscription(name: "", url: trimmed)
         applyTurnplusMeta(fetched.meta, to: &sub)
+        // 🎯 TURNPLUS-подписка одна: креды и звонки у неё общие на всё
+        // приложение, и вторая подписка означала бы два конкурирующих набора
+        // в одном кэше.
+        if sub.isTurnplus, subscriptions.contains(where: { $0.isTurnplus }) {
+            throw SubscriptionError.malformed("TURNPLUS-подписка уже добавлена — можно только одну.")
+        }
         sub.name = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? name! : (parsedURL.host ?? "Subscription"))
         // The "conn" the sheet asked for, clamped the way connect() clamps the
@@ -89,6 +95,42 @@ final class SubscriptionStore: ObservableObject {
     }
 
     // MARK: - TURNPLUS settings
+
+    /// Единственная TURNPLUS-подписка (или nil).
+    var turnplusSubscription: Subscription? {
+        subscriptions.first(where: { $0.isTurnplus })
+    }
+
+    /// «Обновить подписку» — разные вещи в зависимости от состояния.
+    ///
+    /// 🎯 Паттерны:
+    ///  1. Список СЕРВЕРОВ обновляется всегда — это дешёвый GET подписки.
+    ///  2. КРЕДЫ обновляются только если истекли/нет (или явно попросили):
+    ///     свежие креды перезапрашивать бессмысленно — тратится квота и
+    ///     создаётся новый звонок.
+    ///  3. Ссылка на звонок приходит только вместе с новыми кредами.
+    @discardableResult
+    func refreshTurnplus(forceCreds: Bool = false) async -> String {
+        guard let sub = turnplusSubscription else {
+            return "Подписка TURNPLUS не добавлена."
+        }
+        await refresh(sub.id)
+        do {
+            if let cache = try await TurnplusCredsService.refresh(subscription: sub, forceCreds: forceCreds),
+               let exp = cache.earliestExpiry {
+                return "Серверы обновлены · креды до \(Self.hhmm(exp))"
+            }
+            return "Серверы обновлены · креды свежие, запрос не нужен"
+        } catch {
+            return "Серверы обновлены · креды: \(error.localizedDescription)"
+        }
+    }
+
+    private static func hhmm(_ exp: Int64) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
+    }
 
     /// Заменяет подписку по id (настройки TURNPLUS: режим, комната, область).
     ///

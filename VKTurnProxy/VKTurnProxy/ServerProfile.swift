@@ -94,6 +94,13 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var subscriptionId: UUID? = nil
     var remoteKey: String? = nil
 
+    /// Сервер берёт TURN-креды из подписки TURNPLUS, а не из своих данных.
+    ///
+    /// Без привязки к конкретной подписке: она одна на приложение, и второй
+    /// такой быть не может (SubscriptionStore.add это запрещает). Старые
+    /// сохранения поля не содержат — сервер считается «со своими данными».
+    var useSubscriptionCreds: Bool = false
+
     /// Human-readable transport mode, matching the ServerMode picker labels.
     /// Used in log lines and import confirmations.
     var modeLabel: String {
@@ -176,6 +183,9 @@ extension ServerProfile {
         // содержат, и это нормально — такой сервер считается ручным.
         if let v = try c.decodeIfPresent(UUID.self, forKey: .subscriptionId) { subscriptionId = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .remoteKey) { remoteKey = v }
+        // Галка «креды из подписки»: отсутствует в старых сохранениях —
+        // тогда false, то есть свои данные.
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .useSubscriptionCreds) { useSubscriptionCreds = v }
     }
 }
 

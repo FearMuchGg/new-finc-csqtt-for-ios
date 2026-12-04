@@ -144,6 +144,7 @@ extension TunnelConfig {
         // VK-ссылки/аккаунт не используются вообще — пул получает готовые
         // креды из общего кэша подписки.
         let useTurnplus = (d.string(forKey: Turnplus.sourceKey) ?? Turnplus.sourceOwn) == Turnplus.sourceTurnplus
+            || s.useSubscriptionCreds
         // 🎯 Список, а не одна строка: каждая ОК-ссылка — отдельный звонок со
         // своей квотой TURN-аллокаций, и пул раскладывает по ним слоты
         // (pkg/proxy/oklinkpool.go). Невалидные строки отбрасываются здесь же,

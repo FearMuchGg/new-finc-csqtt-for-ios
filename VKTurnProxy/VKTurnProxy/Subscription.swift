@@ -176,6 +176,13 @@ struct TurnplusCred: Codable, Equatable {
     var p: String             // credential
     var urls: [String]        // turn:host:port
     var exp: Int64            // Unix, срок
+    /// Ссылка на звонок, к которому относятся креды (`ok.ru/joincall/…`).
+    ///
+    /// Приходит ТОЛЬКО от VK Teams fallback (поле `join_link`): минтер отдаёт
+    /// креды уже готовыми и ссылку не возвращает. Хранится рядом с кредами,
+    /// потому что живёт и умирает вместе с ними: пока звонок жив, по этой
+    /// ссылке можно перезапросить креды; когда он завершён — нужен новый.
+    var join: String? = nil
 
     var addresses: [String] {
         urls.map { url in
@@ -292,6 +299,30 @@ enum TurnplusCredsService {
             creds: file.hashes)
         SharedLogger.shared.log("[AppDebug] TURNPLUS: получено \(file.hashes.count) кредов напрямую"
             + (file.generated_at.map { ", generated_at=\($0)" } ?? ""))
+        return cache
+    }
+
+    /// Нужны ли новые креды: нет кэша, он от другой подписки или истёк.
+    ///
+    /// 🎯 Главный паттерн обновления: «Обновить подписку» НЕ означает
+    /// «перезапросить креды». Пока креды свежие, запрос к минтеру тратил бы
+    /// квоту и создавал новый звонок на ровном месте.
+    static func needsCreds(_ cache: TurnplusCredsCache?, subscriptionID: UUID) -> Bool {
+        guard let cache, cache.subscriptionID == subscriptionID else { return true }
+        return !cache.isUsable
+    }
+
+    /// Обновляет креды, только если это действительно нужно (или просили явно).
+    @discardableResult
+    static func refresh(subscription: Subscription, forceCreds: Bool) async throws -> TurnplusCredsCache? {
+        if !forceCreds,
+           let cache = TurnplusCredsCache.load(),
+           !needsCreds(cache, subscriptionID: subscription.id) {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: креды свежие — обновление не требуется")
+            return nil
+        }
+        let cache = try await fetchDirect(subscription: subscription)
+        apply(cache)
         return cache
     }
 

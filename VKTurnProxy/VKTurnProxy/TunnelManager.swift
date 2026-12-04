@@ -140,6 +140,10 @@ extension TunnelConfig {
         // резолвер на Swift-стороне гарантирует, что конфиг, показанный в UI,
         // и конфиг, уехавший в туннель, — это один и тот же объект.
         let okCallsEnabled = d.bool(forKey: "okCallsEnabled")
+        // Источник кредов: подписка TURNPLUS или свои данные. В режиме TURNPLUS
+        // VK-ссылки/аккаунт не используются вообще — пул получает готовые
+        // креды из общего кэша подписки.
+        let useTurnplus = (d.string(forKey: Turnplus.sourceKey) ?? Turnplus.sourceOwn) == Turnplus.sourceTurnplus
         // 🎯 Список, а не одна строка: каждая ОК-ссылка — отдельный звонок со
         // своей квотой TURN-аллокаций, и пул раскладывает по ним слоты
         // (pkg/proxy/oklinkpool.go). Невалидные строки отбрасываются здесь же,
@@ -167,9 +171,9 @@ extension TunnelConfig {
             allowedIPs: "0.0.0.0/0",
             mtu: String(TunnelMTU.resolve(storedMTU)),
             mtuExplicit: storedMTU != TunnelMTU.automatic,
-            vkLink: lines.first ?? vkLink,
-            cookieLinks: useOKCalls ? [] : lines,
-            okLinks: useOKCalls ? okLinks : [],
+            vkLink: useTurnplus ? "" : (lines.first ?? vkLink),
+            cookieLinks: useTurnplus ? [] : (useOKCalls ? [] : lines),
+            okLinks: [],
             peerAddress: s.peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
@@ -197,7 +201,8 @@ extension TunnelConfig {
             // кредов, а ОК отдаёт их гостю. С включённым флагом приложение
             // открыло бы окно логина перед коннектом — шаг, который в этом
             // режиме не может ничего дать.
-            useCookieAuth: !useOKCalls && d.bool(forKey: "VKAuth"),
+            useCookieAuth: !useTurnplus && !useOKCalls && d.bool(forKey: "VKAuth"),
+            useTurnplusCreds: useTurnplus,
             // ОК-аккаунт: только когда транспорт ОК реально выбран (есть
             // ссылки) и тумблер включён. Иначе оставляем false — расширение
             // сбросит состояние и не будет пытаться.
@@ -623,7 +628,14 @@ class TunnelManager: ObservableObject {
             // relay to move to. Empty for a cached seed: its twin on disk carries them.
             var seedAddresses: [String] = []
 
-            if config.useCookieAuth {
+            if config.useTurnplusCreds {
+                // ── TURNPLUS: креды уже получены из подписки ─────────────────
+                // Никакой предпробы VK/ОК: набор лежит в общем кэше подписки и
+                // уже записан в creds-pool.json, откуда пул его прочитает при
+                // старте. Пустая VK-ссылка здесь штатна, а проба с ней дала бы
+                // ложное «звонок недоступен».
+                SharedLogger.shared.log("[AppDebug] TURNPLUS: предпробa пропущена — креды из кэша подписки")
+            } else if config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────
                 // No captcha here. Ensure a valid logged-in cookie (show the
                 // login WebView if missing/expired), push it into the main-app
@@ -3696,6 +3708,9 @@ struct TunnelConfig {
     // имеет смысл только вместе с okLinks — без ОК-ссылок он ничего не
     // включает.
     var useOKCookieAuth: Bool = false
+    /// Креды берутся из подписки TURNPLUS (общий кэш), а не из VK/ОК.
+    /// В этом режиме предпробa VK не запускается: пул читает кэш с диска.
+    var useTurnplusCreds: Bool = false
     var numConnections: Int = 30 // configurable from Settings; VK allows ~10 simultaneous TURN allocations per cred set, so 30 conns spreads over ceil(N/10) = 3 cred sets plus a "+1 reserve" (4 total slots). 30 strikes a useful balance: enough parallelism for high-throughput single sessions, few enough to avoid overwhelming VK's per-IP rate-limit on cred refresh.
     // Per-slot cooldown after a failed fetch (typically captcha required).
     // Slot stays in cooldown for this long before being eligible to retry.

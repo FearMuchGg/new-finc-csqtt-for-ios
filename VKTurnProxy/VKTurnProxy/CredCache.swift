@@ -240,9 +240,52 @@ enum CredCache {
             return (entry.address, entry.username, entry.password)
         }
 
-        if !skipReasons.isEmpty {
-            SharedLogger.shared.log("[AppDebug] CredCache: no usable cached cred — skipped: \(skipReasons.joined(separator: ", "))")
+        /// Записывает креды подписки TURNPLUS в `creds-pool.json` — файл, который
+    /// Go-пул читает при старте расширения.
+    ///
+    /// Зачем так, а не новым API моста: пул уже умеет подхватывать кэш с диска
+    /// (это его штатный быстрый путь после перезапуска), поэтому готовые
+    /// креды TURNPLUS кладутся туда же и используются без единого запроса к
+    /// VK/ОК. Слоты 0..N-1, по одному креду на слот; `last_used_at = 0` —
+    /// «не использован», значит сатурационный кулдаун к ним не применяется.
+    ///
+    /// 🚨 `mode` = "anon": креды TURNPLUS выпущены сервисом, а не аккаунтом;
+    /// пометка cookie привела бы к тому, что пул в cookie-режиме счёл бы их
+    /// своими, а в анонимном — отказался бы.
+    static func writeTurnplusPool(_ cache: TurnplusCredsCache) {
+        guard let url = cacheURL else {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: нет App Group контейнера — пул не заполнен")
+            return
         }
-        return nil
+        var entries: [CredCacheEntry] = []
+        // Порядок ключей словаря нестабилен, а слоты должны быть стабильны
+        // между запусками — сортируем по коду.
+        for (index, code) in cache.creds.keys.sorted().enumerated() {
+            guard let cred = cache.creds[code] else { continue }
+            let addrs = cred.addresses
+            guard let first = addrs.first else { continue }
+            entries.append(CredCacheEntry(
+                slot: index,
+                address: first,
+                addresses: addrs,
+                username: cred.u,
+                password: cred.p,
+                last_used_at: 0,
+                used_on: nil))
+        }
+        guard !entries.isEmpty else { return }
+        let file = CredCacheFile(
+            version: supportedVersion,
+            saved_at: Int64(Date().timeIntervalSince1970),
+            mode: modeAnon,
+            creds: entries,
+            relay_used_at: nil)
+        do {
+            let data = try JSONEncoder().encode(file)
+            try data.write(to: url, options: .atomic)
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: \(entries.count) кредов записаны в пул")
+        } catch {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: запись пула не удалась: \(error.localizedDescription)")
+        }
     }
 }

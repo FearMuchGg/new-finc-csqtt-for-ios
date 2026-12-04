@@ -50,10 +50,12 @@ final class SubscriptionStore: ObservableObject {
         guard scheme == "https" || (scheme == "http" && isLocal(parsedURL))
         else { throw SubscriptionError.insecureURL }
 
-        let parsed = try await fetchServers(from: parsedURL)
+        let fetched = try await fetchServers(from: parsedURL)
+        let parsed = fetched.servers
         guard !parsed.isEmpty else { throw SubscriptionError.empty }
 
         var sub = Subscription(name: "", url: trimmed)
+        applyTurnplusMeta(fetched.meta, to: &sub)
         sub.name = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? name! : (parsedURL.host ?? "Subscription"))
         // The "conn" the sheet asked for, clamped the way connect() clamps the
@@ -86,6 +88,18 @@ final class SubscriptionStore: ObservableObject {
         save()
     }
 
+    // MARK: - TURNPLUS settings
+
+    /// Заменяет подписку по id (настройки TURNPLUS: режим, комната, область).
+    ///
+    /// Отдельный метод, потому что эти поля живут на подписке, а не на
+    /// серверах: обновление серверов их не трогает.
+    func replace(_ sub: Subscription) {
+        guard let index = subscriptions.firstIndex(where: { $0.id == sub.id }) else { return }
+        subscriptions[index] = sub
+        save()
+    }
+
     // MARK: - Refresh
 
     func refresh(_ id: UUID) async {
@@ -97,8 +111,10 @@ final class SubscriptionStore: ObservableObject {
         do {
             let sub = subscriptions[index]
             guard let url = URL(string: sub.url) else { throw SubscriptionError.badURL }
-            let parsed = try await fetchServers(from: url)
+            let fetched = try await fetchServers(from: url)
+            let parsed = fetched.servers
             guard !parsed.isEmpty else { throw SubscriptionError.empty }
+            applyTurnplusMeta(fetched.meta, to: &subscriptions[index])
 
             var identity = sub.deviceID
             if identity == nil || identity!.isEmpty {
@@ -246,7 +262,7 @@ final class SubscriptionStore: ObservableObject {
 
     // MARK: - Networking
 
-    private func fetchServers(from url: URL) async throws -> [SubscriptionServer] {
+    private func fetchServers(from url: URL) async throws -> (servers: [SubscriptionServer], meta: SubscriptionParser.TurnplusMeta?) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("application/json, text/html;q=0.9, */*", forHTTPHeaderField: "Accept")
@@ -261,7 +277,26 @@ final class SubscriptionStore: ObservableObject {
             data: data,
             contentType: http.value(forHTTPHeaderField: "Content-Type"),
             baseURL: url)
-        return servers
+        // Мета TURNPLUS рядом с серверами: адрес сервиса кредов и токен.
+        // Отсутствие меты — обычная подписка, а не ошибка.
+        return (servers, SubscriptionParser.turnplusMeta(data))
+    }
+
+    /// Применяет мету TURNPLUS к подписке: тип, адрес кредов, токен в Keychain.
+    ///
+    /// 🚨 Токен НЕ кладётся в Subscription (она уезжает в бэкап и в
+    /// UserDefaults) — только в Keychain. В подписке остаётся лишь признак
+    /// типа и адрес сервиса.
+    private func applyTurnplusMeta(_ meta: SubscriptionParser.TurnplusMeta?, to sub: inout Subscription) {
+        guard let meta else { return }
+        sub.kind = Turnplus.kind
+        sub.credsUrl = meta.credsUrl
+        if !TurnplusTokenStore.save(meta.token) {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: не удалось сохранить токен в Keychain")
+        }
+        if sub.credsTransport == nil { sub.credsTransport = "direct" }
+        if sub.cupsScope == nil { sub.cupsScope = "all" }
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана, credsUrl=\(meta.credsUrl), token=\(TurnplusTokenStore.masked(meta.token))")
     }
 
     private func isLocal(_ url: URL) -> Bool {

@@ -43,3 +43,9 @@ release.sh
 install.sh
 idev.sh
 iphone.tcpdump.sh
+
+# Go build caches
+.gocache*/
+*.token
+*.url
+creds.json

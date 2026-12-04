@@ -58,6 +58,56 @@ struct SubscriptionsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
+                    // ── TURNPLUS: источник кредов ────────────────────────
+                    // Креды общие на всю подписку (привязаны к звонкам), поэтому
+                    // настройки живут здесь, а не в карточке каждого сервера.
+                    if sub.isTurnplus {
+                        Toggle("Get credentials via Cups.online", isOn: Binding(
+                            get: { (sub.credsTransport ?? "direct") == "cups" },
+                            set: { on in
+                                var s = sub
+                                s.credsTransport = on ? "cups" : "direct"
+                                store.replace(s)
+                            }))
+
+                        if (sub.credsTransport ?? "direct") == "cups" {
+                            Toggle("Only initial credentials via room", isOn: Binding(
+                                get: { (sub.cupsScope ?? "all") == "initial" },
+                                set: { on in
+                                    var s = sub
+                                    s.cupsScope = on ? "initial" : "all"
+                                    store.replace(s)
+                                }))
+
+                            TextField("Cups.online room link", text: Binding(
+                                get: { sub.cupsRoom ?? "" },
+                                set: { value in
+                                    var s = sub
+                                    s.cupsRoom = value
+                                    store.replace(s)
+                                }))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption)
+                        }
+
+                        Button {
+                            Task { await requestTurnplusCreds(sub) }
+                        } label: {
+                            Label(busy ? "Requesting…" : "Request credentials",
+                                  systemImage: "key.horizontal")
+                        }
+                        .disabled(busy)
+
+                        if let cache = TurnplusCredsCache.load(),
+                           cache.subscriptionID == sub.id,
+                           let exp = cache.earliestExpiry {
+                            Text("Valid until \(Self.hhmm(exp)) · \(cache.creds.count) relays · \(cache.source)")
+                                .font(.caption2)
+                                .foregroundStyle(cache.isUsable ? Color.green : Color.orange)
+                        }
+                    }
+
                     HStack {
                         Text("Device")
                             .font(.caption)
@@ -233,5 +283,41 @@ struct SubscriptionsView: View {
             self.error = error.localizedDescription
         }
         busy = false
+    }
+
+    /// Запрос кредов TURNPLUS и раскладка их по пулу.
+    ///
+    /// Режим `direct` работает сразу. Режим `cups` требует серверного моста,
+    /// которого в этой сборке ещё нет: честно сообщаем об этом, а не ходим
+    /// напрямую в нарушение выбранного режима.
+    @MainActor
+    private func requestTurnplusCreds(_ sub: Subscription) async {
+        busy = true
+        error = nil
+        defer { busy = false }
+
+        if (sub.credsTransport ?? "direct") == "cups" {
+            let room = (sub.cupsRoom ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            error = room.isEmpty
+                ? "Укажите ссылку на комнату Cups.online."
+                : "Канал Cups.online ещё не подключён в этой сборке: запустите серверный мост и обновите приложение. Пока выключите «Get credentials via Cups.online» — тогда креды запрашиваются напрямую."
+            return
+        }
+
+        do {
+            let cache = try await TurnplusCredsService.fetchDirect(subscription: sub)
+            TurnplusCredsService.apply(cache)
+            var s = sub
+            if (sub.cupsScope ?? "all") == "initial" { s.primaryFetched = true }
+            store.replace(s)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private static func hhmm(_ exp: Int64) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
     }
 }

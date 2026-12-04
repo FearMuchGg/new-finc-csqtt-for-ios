@@ -211,28 +211,45 @@ private struct ActiveServerControls: View {
     /// host it re-renders the NavigationView on every write.
     @AppStorage("vkLink") private var vkLink = ""
 
-    /// Источник TURN-кредов — тумблер на этом (главном) экране.
+    /// Источник TURN-кредов: подписка TURNPLUS или свои данные.
     ///
-    /// 🚨 Это НЕ выбор сервера и не режим транспорта данных: сервер, порт,
-    /// шифрование и WRAP остаются прежними. Меняется только то, ОТКУДА берётся
-    /// пара username/password для TURN-аллокации: у VK (поле vkLink) или у
-    /// гостевого входа в звонок Одноклассников (поле okLink). Ровно поэтому оба
-    /// поля живут отдельно и не перезаписывают друг друга.
+    /// 🚨 Это НЕ режим транспорта данных: сервер, порт и шифрование прежние.
+    /// Меняется только то, откуда берётся пара username/password: готовый
+    /// набор из подписки (общий на все её серверы) или прежний путь с
+    /// VK-ссылкой/аккаунтом.
+    @AppStorage(Turnplus.sourceKey) private var credsSource = Turnplus.sourceOwn
+
+    /// Мост к Bool для тумблера.
+    private var useTurnplusCreds: Binding<Bool> {
+        Binding(get: { credsSource == Turnplus.sourceTurnplus },
+                set: { credsSource = $0 ? Turnplus.sourceTurnplus : Turnplus.sourceOwn })
+    }
+
+    /// Строка под тумблером: когда истекают ОБЩИЕ креды подписки.
     ///
-    /// 🚨 Читаются ЗДЕСЬ ЖЕ, в этом дочернем view: `@AppStorage` на хосте
-    /// подписывает его на каждую запись и пересобирает NavigationView, что
-    /// сбрасывало бы всё, что открыто поверх (build 177, GitHub #65).
-    @AppStorage("okCallsEnabled") private var okCallsEnabled = false
-    @AppStorage("okLink") private var okLink = ""
+    /// Креды одни на все серверы (привязаны к звонкам, а не к серверам),
+    /// поэтому и показываются одной строкой, а не у каждого сервера.
+    private var turnplusStatusLine: String {
+        guard credsSource == Turnplus.sourceTurnplus else {
+            return "Credentials come from your own data (VK call link / VK account)."
+        }
+        guard let cache = TurnplusCredsCache.load() else {
+            return "No TURNPLUS credentials yet — open Settings → Subscriptions → TURNPLUS and press “Request credentials”."
+        }
+        guard let exp = cache.earliestExpiry else { return "TURNPLUS credentials: unknown expiry." }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        let until = f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
+        return cache.isUsable
+            ? "Valid until \(until) · \(cache.creds.count) TURN relays · source: \(cache.source)"
+            : "Expired at \(until) — refresh in Settings → Subscriptions → TURNPLUS."
+    }
 
-    /// Валидные ОК-приглашения из поля — все, а не первое. Их число и есть
-    /// число независимых квот, которые получит пул.
-    private var okLinks: [String] { InviteLink.canonicalOKList(okLink) }
-
-    /// Транспорт включён, но ни одной валидной ссылки нет — блокирующее
-    /// состояние, а не «просто пусто»: Connect обязан не сработать, иначе
-    /// вместо подсказки будет молчаливый сбой после старта расширения.
-    private var okCallsMisconfigured: Bool { okCallsEnabled && okLinks.isEmpty }
+    private var turnplusStatusColor: Color {
+        guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
+        guard let cache = TurnplusCredsCache.load(), cache.isUsable else { return .orange }
+        return .green
+    }
 
     /// Правдиво ли текущая сессия отражает тумблер. Смена источника кредов
     /// поднимает НОВЫЙ пул, поэтому живой туннель продолжает работать на том,
@@ -260,8 +277,11 @@ private struct ActiveServerControls: View {
         // туннель. Иначе тумблер на ОК оставлял бы Connect заблокированным
         // из-за пустого VK-поля (и наоборот) — а это ровно тот перекос, из-за
         // которого кнопка молча не нажимается.
-        let inviteIssue: ConfigValidation.Issue? = okCallsEnabled
-            ? ConfigValidation.okCallLinks(okLink, required: true)
+        // Приглашение нужно только в режиме «свои данные». В режиме TURNPLUS
+        // креды приходят из подписки, и требовать VK-ссылку было бы ошибкой,
+        // блокирующей единственный рабочий путь.
+        let inviteIssue: ConfigValidation.Issue? = credsSource == Turnplus.sourceTurnplus
+            ? nil
             : ConfigValidation.vkLink(vkLink)
         var issues: [ConfigValidation.Issue?] = [
             inviteIssue,
@@ -337,36 +357,23 @@ private struct ActiveServerControls: View {
             // ── Источник TURN-кредов ─────────────────────────────────────────
             // Включён — гостевой вход в звонки Одноклассников (ok.ru/joincall),
             // выключен — VK, как было. Поле каждого источника своё, поэтому
-            // переключение ничего не теряет.
+            // ── Источник TURN-кредов ─────────────────────────────────────────
+            // TURNPLUS — готовые креды из подписки (общие для всех её серверов).
+            // Свои — прежний путь: VK-ссылка/аккаунт и собственные звонки.
             VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: $okCallsEnabled) {
-                    Text("OK Calls (Одноклассники)")
+                Toggle(isOn: $useTurnplusCreds) {
+                    Text("TURNPLUS credentials")
                         .font(.subheadline)
                 }
                 .toggleStyle(.switch)
 
-                Text(okCallsEnabled
-                     ? (okLinks.count > 1
-                        ? "TURN credentials come from \(okLinks.count) OK calls — one quota each. Add more in Settings → OK Call Link."
-                        : "TURN credentials come from a guest OK call. Add its link in Settings → OK Call Link.")
-                     : "TURN credentials come from VK (the VK Call Link in Settings).")
+                Text(turnplusStatusLine)
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(turnplusStatusColor)
                     .fixedSize(horizontal: false, vertical: true)
 
-                // Включили, а ссылки нет: сказать ДО нажатия Connect, а не
-                // после тихого отказа расширения.
-                if okCallsMisconfigured {
-                    Text("No OK link yet — open Settings → OK Call Link and paste an ok.ru/joincall/… invite.")
-                        .font(.caption2)
-                        .foregroundColor(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                // Туннель поднят на прежнем источнике: честно предупредить,
-                // а не рвать соединение самовольно.
                 if transportSwitchNeedsReconnect {
-                    Text("Reconnect to switch the credential source for the running tunnel.")
+                    Text("Reconnect to apply the credential source.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -705,79 +712,6 @@ struct SettingsView: View {
                 Text("Creates a new VK call FROM YOUR VK ACCOUNT and puts its link at the top of the field above. This is not anonymous: the call belongs to the account you confirm on the next screen, so a burner is recommended. Created from the saved VK login; the cookie-auth toggle below may stay off.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
-            }
-
-            // ── Второй источник приглашений: звонки Одноклассников ───────────
-            //
-            // Зачем: VK закрыл анонимный вход в звонки (коды 960/9005), и путь
-            // через VK-API отвечает отказом на любой client_id. Гостевой вход в
-            // звонок ОК отдаёт те же TURN-креды из той же инфраструктуры
-            // (okcdn.ru), только без аккаунта и без капчи.
-            //
-            // 🚨 Поле НЕ дублирует VK-поле и не перезаписывает его: формат и
-            // путь обработки разные, а переключение тумблера ничего не теряет.
-            Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(okCallsEnabled
-                         ? (okLinks.count == 1
-                            ? "OK Call Link — active, 1 invite (1 call quota)"
-                            : "OK Call Link — active, \(okLinks.count) invites (\(okLinks.count) call quotas)")
-                         : "OK Call Link — used only when the OK Calls switch is on")
-                        .font(.caption).foregroundColor(.secondary)
-                    TextEditor(text: $okLink)
-                        .frame(minHeight: 70)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        // Приглашения приходят как ссылки на телефоне —
-                        // клавиатура с автозаменой калечит токен (дефис в
-                        // «тире», точки в конце предложения).
-                        .keyboardType(.URL)
-                }
-
-                hint(ConfigValidation.okCallLinks(okLink, required: okCallsEnabled))
-
-                Toggle("Use OK Calls for TURN credentials", isOn: $okCallsEnabled)
-            } header: {
-                Text("OK Call Link (Одноклассники)")
-            } footer: {
-                Text("Paste one invite per line: https://ok.ru/joincall/<token>. Each invite is a separate OK call with its own TURN allocation quota, so more lines mean more usable connections and survival when one call ends. The switch above (and on the main screen) decides which of the two links the tunnel uses; the other link is kept as is. VK account (cookie) auth does not apply while this transport is on.")
-            }
-
-            // ── Вход в аккаунт ОК ────────────────────────────────────────────
-            //
-            // Гостевой вход ОК закрыт 03.12.2026, поэтому живой аккаунт —
-            // единственный способ получить TURN-креды через ОК. Устроено
-            // так же, как VK Account Auth выше: cookie лежат в Keychain,
-            // тумблер их НЕ удаляет, а просто перестаёт использовать.
-            Section {
-                Toggle("Use OK account (cookie) auth", isOn: $okAuthEnabled)
-
-                if okAuthEnabled {
-                    HStack {
-                        Text("Session")
-                        Spacer()
-                        Text(okCookieStatusText)
-                            .foregroundColor(okCookieStatusColor)
-                    }
-                    .font(.subheadline)
-
-                    Button {
-                        showOKAuthLogin = true
-                    } label: {
-                        Label(okCookieInfo == nil ? "Log in to OK…" : "Re-login to OK…",
-                              systemImage: "person.crop.circle.badge.checkmark")
-                    }
-
-                    if okCookieInfo != nil {
-                        Button(role: .destructive) { showDeleteOKCookiesConfirm = true } label: {
-                            Label("Delete saved OK cookies", systemImage: "trash")
-                        }
-                    }
-                }
-            } header: {
-                Text("OK Account Auth")
-            } footer: {
-                Text("Required when OK closes guest access (it did on 03.12.2026). The session is stored in the Keychain only — never in backups, never in the VPN configuration. Turning the switch off keeps the cookie. Use a spare OK account: a call that runs for days looks unlike a human.")
             }
 
             // One NavigationLink per server (stable identity) — avoids the

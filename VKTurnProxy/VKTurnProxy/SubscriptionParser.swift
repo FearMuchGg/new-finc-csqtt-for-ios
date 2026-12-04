@@ -22,6 +22,27 @@ import Foundation
 
 enum SubscriptionParser {
 
+    /// Метаданные подписки TURNPLUS, которые лежат рядом с серверами.
+    struct TurnplusMeta {
+        var credsUrl: String
+        var token: String
+    }
+
+    /// Достаёт `credsUrl` + `credsToken` из ответа TURNPLUS.
+    ///
+    /// 🚨 Токен НЕ пишется в логи и НЕ возвращается в UI: вызывающий кладёт
+    /// его в Keychain через TurnplusTokenStore. Здесь он только передаётся.
+    static func turnplusMeta(_ data: Data) -> TurnplusMeta? {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              let profiles = dict["profiles"] as? [[String: Any]],
+              let first = profiles.first,
+              let credsUrl = first["credsUrl"] as? String, !credsUrl.isEmpty,
+              let token = first["credsToken"] as? String, !token.isEmpty
+        else { return nil }
+        return TurnplusMeta(credsUrl: credsUrl, token: token)
+    }
+
     static func parse(data: Data,
                       contentType: String?,
                       baseURL: URL) throws -> [SubscriptionServer] {

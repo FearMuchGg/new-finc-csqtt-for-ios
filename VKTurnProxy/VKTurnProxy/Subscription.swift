@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import Security
 
 struct Subscription: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
@@ -23,6 +24,37 @@ struct Subscription: Codable, Identifiable, Equatable {
     var lastUpdated: Date? = nil
     var lastError: String? = nil
     var enabled: Bool = true
+
+    // MARK: - TURNPLUS (единственный формат, который выдаёт готовые креды)
+    //
+    // Поля ниже заполняются парсером для подписки TURNPLUS и пусты для
+    // обычных списков серверов. `kind == "turnplus"` — признак, по которому
+    // UI показывает раздел TURNPLUS и разрешает запрос кредов.
+
+    /// "turnplus" для подписки TURNPLUS, nil для обычной.
+    var kind: String? = nil
+
+    /// Адрес сервиса кредов из самой подписки (обычно …/creds/v1/creds).
+    /// НЕ токен: токен живёт в Keychain (TurnplusTokenStore).
+    var credsUrl: String? = nil
+
+    /// Ссылка/UUID комнаты Cups.online. Пусто — режим комнаты недоступен.
+    var cupsRoom: String? = nil
+
+    /// Куда ходить за кредами: "direct" (напрямую) или "cups" (через комнату).
+    var credsTransport: String? = nil
+
+    /// Область действия комнаты: "all" (всегда) или "initial" (только первые).
+    var cupsScope: String? = nil
+
+    /// Первичные креды уже получены через комнату — для `cupsScope == "initial"`.
+    /// Переживает перезапуск: иначе «первичные» запрашивались бы каждый раз.
+    var primaryFetched: Bool? = nil
+
+    var isTurnplus: Bool { kind == Turnplus.kind }
+
+    /// Показывать ли запросы через комнату в UI.
+    var usesCups: Bool { isTurnplus && (credsTransport ?? "direct") == "cups" }
 
     /// THE device identity for this whole subscription. Every server it
     /// produces carries this value, so a provider that binds an account to one
@@ -112,5 +144,212 @@ enum SubscriptionError: LocalizedError {
         case .empty: return "The subscription contains no servers."
         case .malformed(let why): return "The subscription could not be read: \(why)"
         }
+    }
+}
+
+// MARK: - TURNPLUS format
+
+enum Turnplus {
+    /// Значение `Subscription.kind` для подписки TURNPLUS.
+    static let kind = "turnplus"
+
+    /// Ключ UserDefaults: источник кредов на главном экране.
+    /// "turnplus" — из подписки, "own" — свои данные (VK/OK + свои звонки).
+    static let sourceKey = "credsSource"
+    static let sourceTurnplus = "turnplus"
+    static let sourceOwn = "own"
+}
+
+/// Один сервер из подписки TURNPLUS (поле `profiles[]`).
+struct TurnplusProfile: Equatable {
+    var name: String
+    var peer: String          // host:port
+    var password: String
+    var hashes: [String]      // ссылки на звонки; для TURNPLUS это ОК
+    var workersPerHash: Int
+    var listenPort: Int
+}
+
+/// Одна пара TURN-кредов из ответа сервиса.
+struct TurnplusCred: Codable, Equatable {
+    var u: String             // username, "<exp>:<id>"
+    var p: String             // credential
+    var urls: [String]        // turn:host:port
+    var exp: Int64            // Unix, срок
+
+    var addresses: [String] {
+        urls.map { url in
+            let clean = url.split(separator: "?").first.map(String.init) ?? url
+            return clean.replacingOccurrences(of: "turn:", with: "")
+                        .replacingOccurrences(of: "turns:", with: "")
+        }.filter { !$0.isEmpty }
+    }
+}
+
+/// Ответ `GET …/creds/v1/creds`.
+struct TurnplusCredsFile: Codable {
+    var version: Int?
+    var generated_at: Int64?
+    var hashes: [String: TurnplusCred]
+}
+
+/// Кэш кредов подписки: общий для всех её серверов и переживающий перезапуск.
+///
+/// 🚨 Лежит в App Group, чтобы расширение и приложение видели один набор;
+/// 🚨 НЕ попадает в бэкап и НЕ логируется: это доступ к трафику.
+struct TurnplusCredsCache: Codable {
+    var version: Int = 1
+    var subscriptionID: UUID?
+    var source: String            // "direct" | "cups"
+    var fetchedAt: Int64
+    var creds: [String: TurnplusCred]
+
+    /// Самая ранняя точка истечения среди кредов — то, что UI показывает
+    /// строкой «действительны до…».
+    var earliestExpiry: Int64? {
+        creds.values.map(\.exp).min()
+    }
+
+    var isUsable: Bool {
+        guard let exp = earliestExpiry else { return false }
+        // Запас 5 минут: пул должен успеть подняться до истечения.
+        return Double(exp) - Date().timeIntervalSince1970 > 300
+    }
+
+    static var fileURL: URL? {
+        AppGroup.containerURL?.appendingPathComponent("turnplus-creds.json")
+    }
+
+    static func load() -> TurnplusCredsCache? {
+        guard let url = fileURL, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(TurnplusCredsCache.self, from: data)
+    }
+
+    func save() {
+        guard let url = Self.fileURL, let data = try? JSONEncoder().encode(self) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func clear() {
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// Токен подписки TURNPLUS — в Keychain, как cookie VK/OK.
+///
+/// 🚨 Ссылка подписки и токен — это ключ ко всему трафику: они не пишутся ни
+/// в UserDefaults, ни в бэкап, ни в лог. Хранилище по образцу VKCookieStore.
+/// Запрос и применение кредов TURNPLUS.
+///
+/// Один запрос отдаёт набор на все серверы подписки — креды привязаны к
+/// звонкам/релеям, а не к серверам, поэтому кэш общий.
+enum TurnplusCredsService {
+
+    enum Failure: LocalizedError {
+        case noToken
+        case noCredsURL
+        case http(Int)
+        case badBody
+
+        var errorDescription: String? {
+            switch self {
+            case .noToken: return "Токен подписки не найден — обновите подписку."
+            case .noCredsURL: return "В подписке нет адреса сервиса кредов."
+            case .http(let code): return "Сервис кредов ответил HTTP \(code)."
+            case .badBody: return "Ответ сервиса кредов не разбирается."
+            }
+        }
+    }
+
+    /// Прямой запрос к `credsUrl` с токеном из Keychain.
+    ///
+    /// Токен идёт и заголовком, и параметром: сервис принимает оба способа,
+    /// а заголовок надёжнее в сетях, где query режут по сигнатурам.
+    static func fetchDirect(subscription: Subscription) async throws -> TurnplusCredsCache {
+        guard let token = TurnplusTokenStore.load(), !token.isEmpty else { throw Failure.noToken }
+        guard let raw = subscription.credsUrl, var comps = URLComponents(string: raw),
+              comps.url != nil else { throw Failure.noCredsURL }
+        comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "token", value: token)]
+        guard let url = comps.url else { throw Failure.noCredsURL }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.badBody }
+        guard (200..<300).contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+        guard let file = try? JSONDecoder().decode(TurnplusCredsFile.self, from: data),
+              !file.hashes.isEmpty else { throw Failure.badBody }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let cache = TurnplusCredsCache(
+            version: 1,
+            subscriptionID: subscription.id,
+            source: "direct",
+            fetchedAt: now,
+            creds: file.hashes)
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: получено \(file.hashes.count) кредов напрямую"
+            + (file.generated_at.map { ", generated_at=\($0)" } ?? ""))
+        return cache
+    }
+
+    /// Кладёт набор в кэш приложения и в пул расширения.
+    ///
+    /// 🚨 Второй шаг — запись `creds-pool.json`: Go-пул читает его при старте,
+    /// поэтому креды TURNPLUS попадают в слоты без обращения к VK/ОК.
+    static func apply(_ cache: TurnplusCredsCache) {
+        cache.save()
+        CredCache.writeTurnplusPool(cache)
+    }
+}
+
+enum TurnplusTokenStore {
+    private static let service = "com.vkturnproxy.turnplus"
+    private static let account = "creds-token"
+
+    private static var accessGroup: String? { VKCookieStore.sharedAccessGroup }
+
+    static func save(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
+        SecItemDelete(baseQuery() as CFDictionary)
+        var add = baseQuery()
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func load() -> String? {
+        var query = baseQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    static func delete() -> Bool {
+        let status = SecItemDelete(baseQuery() as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// Маска для UI и логов: `tps2.ab12…` (пример, не настоящий токен).
+    static func masked(_ token: String?) -> String {
+        guard let token, !token.isEmpty else { return "нет" }
+        return String(token.prefix(10)) + "…"
+    }
+
+    private static func baseQuery() -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let group = accessGroup { q[kSecAttrAccessGroup as String] = group }
+        return q
     }
 }

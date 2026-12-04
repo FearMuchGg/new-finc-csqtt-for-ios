@@ -141,12 +141,20 @@ struct SubscriptionsView: View {
                             .foregroundStyle(.red)
                     }
 
-                    Button {
-                        Task { await store.refresh(sub.id) }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                    // 🔁 У TURNPLUS-подписки этой кнопки НЕТ: выше, в блоке
+                    // TURNPLUS, стоит «Update subscription» — она делает то же
+                    // самое (перезапрашивает список серверов) и вдобавок
+                    // дотягивает креды, когда они нужны. Две кнопки с почти
+                    // одинаковым действием заставляли гадать, какая из них
+                    // «настоящая», и обе ходили в один и тот же URL.
+                    if !sub.isTurnplus {
+                        Button {
+                            Task { await store.refresh(sub.id) }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(store.refreshing.contains(sub.id))
                     }
-                    .disabled(store.refreshing.contains(sub.id))
 
                     Button(role: .destructive) {
                         store.resetDevice(sub.id)

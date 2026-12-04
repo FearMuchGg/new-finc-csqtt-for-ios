@@ -361,7 +361,10 @@ private struct ActiveServerControls: View {
             // TURNPLUS — готовые креды из подписки (общие для всех её серверов).
             // Свои — прежний путь: VK-ссылка/аккаунт и собственные звонки.
             VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: $useTurnplusCreds) {
+                // 🚨 Без `$`: useTurnplusCreds — это уже Binding (computed
+                // свойство), а `$` работает только с property wrapper'ами
+                // (@State/@Binding/@AppStorage). С `$` строка не компилируется.
+                Toggle(isOn: useTurnplusCreds) {
                     Text("TURNPLUS credentials")
                         .font(.subheadline)
                 }

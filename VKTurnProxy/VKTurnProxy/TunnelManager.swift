@@ -203,11 +203,15 @@ extension TunnelConfig {
             // открыло бы окно логина перед коннектом — шаг, который в этом
             // режиме не может ничего дать.
             useCookieAuth: !useTurnplus && !useOKCalls && d.bool(forKey: "VKAuth"),
-            useTurnplusCreds: useTurnplus,
             // ОК-аккаунт: только когда транспорт ОК реально выбран (есть
             // ссылки) и тумблер включён. Иначе оставляем false — расширение
             // сбросит состояние и не будет пытаться.
             useOKCookieAuth: useOKCalls && d.bool(forKey: "OKAuth"),
+            // 🚨 Строго ПОСЛЕ useOKCookieAuth: TunnelConfig — обычная структура,
+            // и её memberwise init требует порядок объявления полей
+            // (TunnelManager.swift, struct TunnelConfig). Перестановка этих
+            // двух строк — ошибка компиляции «must precede argument».
+            useTurnplusCreds: useTurnplus,
             numConnections: s.numConnections,
             credPoolCooldownSeconds: s.credPoolCooldownSeconds,
             turnServerOverrides: turnServers,

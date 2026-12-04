@@ -49,3 +49,7 @@ iphone.tcpdump.sh
 *.token
 *.url
 creds.json
+
+# CI build logs
+.ci-logs*/
+.ci-art/

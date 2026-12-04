@@ -53,3 +53,5 @@ creds.json
 # CI build logs
 .ci-logs*/
 .ci-art/
+
+.git-msg*.txt

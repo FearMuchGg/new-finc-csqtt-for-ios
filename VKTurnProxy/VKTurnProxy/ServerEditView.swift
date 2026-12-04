@@ -18,6 +18,25 @@ struct ServerEditView: View {
     /// Не в `draft`: это производное от состояния хранилища, а не настройка.
     @State private var credsWarning: String?
 
+    /// Включён ли режим кредов из подписки ГЛОБАЛЬНО (тумблер на главном).
+    ///
+    /// 🚨 Нужен только для честности подписи: `TunnelConfig.make` считает режим
+    /// как `глобальный || пер-серверный`, поэтому при включённом глобальном
+    /// тумблере выключение в этой карточке ничего не меняет — и человек должен
+    /// это видеть, а не гадать, почему сервер всё равно берёт креды из подписки.
+    @AppStorage(Turnplus.sourceKey) private var credsSource = Turnplus.sourceOwn
+
+    private var credsForcedGlobally: Bool { credsSource == Turnplus.sourceTurnplus }
+
+    /// Пересчёт предупреждения «включено, а подписки нет».
+    private func refreshCredsWarning() {
+        if draft.useSubscriptionCreds && SubscriptionStore.shared.turnplusSubscription == nil {
+            credsWarning = "TURNPLUS-подписка не добавлена. Добавьте её в Настройках → Subscriptions."
+        } else {
+            credsWarning = nil
+        }
+    }
+
     // Global (not per-server) — read only to compute the cookie-mode conn cap.
     @AppStorage("vkLink") private var vkLink = ""
     @AppStorage("VKAuth") private var vkAuthEnabled = false
@@ -217,22 +236,20 @@ struct ServerEditView: View {
                 Toggle("Take credentials from subscription", isOn: $draft.useSubscriptionCreds)
                     // Однопараметрическая форма onChange: deployment target 15/16,
                     // а форма с двумя аргументами объявлена только в iOS 17.
-                    .onChange(of: draft.useSubscriptionCreds) { on in
-                        // Включили, а подписки нет — говорим об этом СРАЗУ, а
-                        // не на Connect: пустой пул выглядел бы как «сервер
-                        // недоступен», хотя дело в отсутствующей подписке.
-                        if on && SubscriptionStore.shared.turnplusSubscription == nil {
-                            credsWarning = "TURNPLUS-подписка не добавлена. Добавьте её в Настройках → Subscriptions."
-                        } else {
-                            credsWarning = nil
-                        }
-                    }
+                    .onChange(of: draft.useSubscriptionCreds) { _ in refreshCredsWarning() }
                 // Предупреждение живёт рядом с тумблером: включённый режим без
                 // подписки — это состояние, из которого Connect не выйдет.
                 if let credsWarning {
                     Text(credsWarning)
                         .font(.caption)
                         .foregroundColor(.orange)
+                }
+                // Фактическое состояние важнее положения тумблера: глобальный
+                // тумблер включающий, поэтому здесь «off» может ничего не значить.
+                if credsForcedGlobally {
+                    Text("The global switch on the main screen is on, so every server takes credentials from the subscription — turning this off here will not change that.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             } header: {
                 Text("TURN credentials")
@@ -291,6 +308,10 @@ struct ServerEditView: View {
             if draft.useCsqtt && draft.csqttDeviceID.isEmpty {
                 draft.csqttDeviceID = UUID().uuidString
             }
+            // Предупреждение пересчитываем при каждом входе: подписку могли
+            // удалить, пока экран был закрыт, и тогда «зелёный» тумблер врал бы
+            // — Connect упирался бы в отсутствие подписки.
+            refreshCredsWarning()
         }
         .navigationTitle(draft.serverName.isEmpty ? "Server" : draft.serverName)
         .navigationBarTitleDisplayMode(.inline)

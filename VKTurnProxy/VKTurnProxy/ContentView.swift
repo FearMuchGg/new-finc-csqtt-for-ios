@@ -248,14 +248,21 @@ private struct ActiveServerControls: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         let until = f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
-        return cache.isUsable
-            ? "Valid until \(until) · \(cache.creds.count) TURN relays · source: \(cache.source)"
-            : "Expired at \(until) — refresh in Settings → Subscriptions → TURNPLUS."
+        if !cache.isUsable {
+            return "Expired at \(until) — refresh in Settings → Subscriptions → TURNPLUS."
+        }
+        if cache.needsRefresh {
+            return "Valid until \(until) — expiring soon; it refreshes when you next open the app."
+        }
+        return "Valid until \(until) · \(cache.creds.count) TURN relays · source: \(cache.source)"
     }
 
     private var turnplusStatusColor: Color {
         guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
-        guard let cache = TurnplusCredsCache.load(), cache.isUsable else { return .orange }
+        // Оранжевый — когда креды пора обновлять (остаток < 30 мин), а не
+        // только когда они формально непригодны: иначе строка выглядела
+        // зелёной за минуту до истечения.
+        guard let cache = TurnplusCredsCache.load(), !cache.needsRefresh else { return .orange }
         return .green
     }
 

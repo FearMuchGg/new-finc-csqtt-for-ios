@@ -89,7 +89,11 @@ struct SubscriptionsView: View {
                            let exp = cache.earliestExpiry {
                             Text("Valid until \(Self.hhmm(exp)) · \(cache.creds.count) relays · \(cache.source)")
                                 .font(.caption2)
-                                .foregroundStyle(cache.isUsable ? Color.green : Color.orange)
+                                // Оранжевый — когда креды уже ПОРА обновлять
+                                // (остаток < 30 мин), а не только когда они
+                                // формально непригодны. Иначе строка оставалась
+                                // зелёной за минуту до истечения.
+                                .foregroundStyle(cache.needsRefresh ? Color.orange : Color.green)
                         }
                     }
 
@@ -318,7 +322,16 @@ struct SubscriptionsView: View {
     private func refreshTurnplus(_ sub: Subscription) async {
         busy = true
         error = nil
+        info = nil
         defer { busy = false }
-        info = await store.refreshTurnplus(forceCreds: false)
+        // Результат несёт признак «креды не получены»: тогда это ошибка, а не
+        // нейтральная подсказка — иначе человек читает «серверы обновлены» и
+        // не замечает, что кредов нет.
+        let report = await store.refreshTurnplus(forceCreds: false)
+        if report.credsFailed {
+            error = report.text
+        } else {
+            info = report.text
+        }
     }
 }

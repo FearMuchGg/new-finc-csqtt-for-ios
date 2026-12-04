@@ -678,6 +678,13 @@ class TunnelManager: ObservableObject {
                     return
                 }
                 SharedLogger.shared.log("[AppDebug] TURNPLUS: креды из кэша подписки — \(cache.creds.count) шт., source=\(cache.source)")
+                // 🎯 Один кред покрывает ~10 одновременных аллокаций. Если
+                // соединений запрошено больше, чем даёт набор, пулу не хватит
+                // слотов и он попытается минтить — а в этом режиме минтить
+                // нечем (VK-ссылки нет). Предупреждаем, пока это видно.
+                if cache.creds.count * 10 < config.numConnections {
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: соединений \(config.numConnections), а кредов \(cache.creds.count) — слотов может не хватить; уменьшите Connections или обновите подписку")
+                }
                 // Seed для слота 0 из того же набора. Пул и так прочитает
                 // creds-pool.json, но с готовым seed первое соединение
                 // поднимается сразу, без холодного чтения файла. Порядок ключей
@@ -922,7 +929,15 @@ class TunnelManager: ObservableObject {
     /// a swallowed failure used to connect on the old mode's cache AND mark the
     /// mode as changed, so the next attempt skipped the clear altogether.
     func clearCredCacheIfAuthModeChanged(config: TunnelConfig) -> String? {
-        let curAuthMode = config.useCookieAuth ? "cookie" : "anon"
+        // 🚨 ТРЕТИЙ режим, а не два. Креды из подписки TURNPLUS в файле пула
+        // помечены "anon" (они не от аккаунта VK), и раньше из-за этого смена
+        // «подписка ↔ свои данные» кэш НЕ очищала: оба режима были "anon".
+        // Пул после переключения подхватывал ЧУЖОЙ набор — креды подписки на
+        // VK-сервере и наоборот. Маркер живёт только в UserDefaults: сам файл
+        // обязан остаться "anon", иначе Go-пул его не примет.
+        let curAuthMode = config.useTurnplusCreds
+            ? "turnplus"
+            : (config.useCookieAuth ? "cookie" : "anon")
         let last = UserDefaults.standard.string(forKey: "lastConnectAuthMode")
         let decision = AuthModeCacheGuard.run(last: last, current: curAuthMode) {
             SharedLogger.shared.log("[AppDebug] auth mode changed (\(last ?? "?") → \(curAuthMode)) — clearing cred cache")

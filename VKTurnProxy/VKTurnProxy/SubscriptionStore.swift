@@ -31,6 +31,15 @@ final class SubscriptionStore: ObservableObject {
     /// и два новых набора вместо одного.
     private var autoRefreshInFlight = false
 
+    /// Минимальный интервал между автоматическими проходами.
+    ///
+    /// 🚨 `.task` на главном экране срабатывает при КАЖДОМ его появлении
+    /// (возврат из Настроек, из логов, из карточки сервера), а каждый проход
+    /// может дёрнуть сеть. Пять минут — тот же порядок, что период опроса в
+    /// Android, и при этом вход «после паузы» остаётся новым событием.
+    private static let autoRefreshMinGap: TimeInterval = 5 * 60
+    private static let autoRefreshKey = "turnplusAutoRefreshAt"
+
     private let d = UserDefaults.standard
     private let key = "subscriptions_v1"
 
@@ -118,20 +127,31 @@ final class SubscriptionStore: ObservableObject {
     ///     создаётся новый звонок.
     ///  3. Ссылка на звонок приходит только вместе с новыми кредами.
     @discardableResult
-    func refreshTurnplus(forceCreds: Bool = false) async -> String {
+    func refreshTurnplus(forceCreds: Bool = false) async -> RefreshReport {
         guard let sub = turnplusSubscription else {
-            return "Подписка TURNPLUS не добавлена."
+            return RefreshReport(text: "Подписка TURNPLUS не добавлена.")
         }
         await refresh(sub.id)
         do {
             if let cache = try await TurnplusCredsService.refresh(subscription: sub, forceCreds: forceCreds),
                let exp = cache.earliestExpiry {
-                return "Серверы обновлены · креды до \(Self.hhmm(exp))"
+                return RefreshReport(text: "Серверы обновлены · креды до \(Self.hhmm(exp))")
             }
-            return "Серверы обновлены · креды свежие, запрос не нужен"
+            return RefreshReport(text: "Серверы обновлены · креды свежие, запрос не нужен")
         } catch {
-            return "Серверы обновлены · креды: \(error.localizedDescription)"
+            // 🚨 Ошибка кредов — именно ошибка. Раньше она возвращалась одной
+            // строкой «Серверы обновлены · креды: …», которую UI показывал как
+            // нейтральную подсказку, и человек не замечал, что кредов нет.
+            return RefreshReport(text: "Серверы обновлены · креды: \(error.localizedDescription)",
+                                 credsFailed: true)
         }
+    }
+
+    /// Результат «Обновить подписку»: текст для UI и признак, что креды не
+    /// получены (тогда строка показывается как ошибка, а не как успех).
+    struct RefreshReport {
+        var text: String
+        var credsFailed: Bool = false
     }
 
     private static func hhmm(_ exp: Int64) -> String {
@@ -193,8 +213,12 @@ final class SubscriptionStore: ObservableObject {
 
     /// Called from the server menu on open: a user who just added or changed a
     /// server on the panel expects to see it without a relaunch.
-    func refreshIfStale(maxAge: TimeInterval = 15 * 60) async {
+    func refreshIfStale(maxAge: TimeInterval = 15 * 60, skipping: Set<UUID> = []) async {
         for sub in subscriptions where sub.enabled {
+            // Пропуск нужен автоматическому проходу при входе: подписку,
+            // которую целиком обновит refreshTurnplus (серверы + креды),
+            // незачем запрашивать здесь второй раз — это тот же URL.
+            if skipping.contains(sub.id) { continue }
             if let last = sub.lastUpdated, Date().timeIntervalSince(last) < maxAge { continue }
             await refresh(sub.id)
         }
@@ -218,15 +242,33 @@ final class SubscriptionStore: ObservableObject {
         guard !autoRefreshInFlight else { return }
         autoRefreshInFlight = true
         defer { autoRefreshInFlight = false }
+
+        // Не чаще раза в autoRefreshMinGap — см. комментарий у константы.
+        let lastRun = UserDefaults.standard.double(forKey: Self.autoRefreshKey)
+        let now = Date().timeIntervalSince1970
+        if lastRun > 0, now - lastRun < Self.autoRefreshMinGap { return }
+        UserDefaults.standard.set(now, forKey: Self.autoRefreshKey)
+
+        // 🎯 Решение принимается ДО первого запроса. Если кредам TURNPLUS пора
+        // обновиться, всю эту подписку закрывает refreshTurnplus — он сам
+        // сначала тянет список серверов, потом креды. Иначе выходило два GET
+        // одного и того же URL: refreshIfStale, а следом refresh внутри
+        // refreshTurnplus.
+        let tp = turnplusSubscription
+        let tpNeedsCreds: Bool = {
+            guard let tp else { return false }
+            return TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: tp.id)
+        }()
+        var skip: Set<UUID> = []
+        if tpNeedsCreds, let tp { skip.insert(tp.id) }
+
         // Обычные подписки: только список серверов и только если он старый —
         // дешёвый GET, но и его не делаем на каждый вход.
-        await refreshIfStale(maxAge: 60 * 60)
+        await refreshIfStale(maxAge: 60 * 60, skipping: skip)
+
         // TURNPLUS: креды — только когда остаток меньше refreshMargin.
         // Свежие не перезапрашиваем: каждый запрос тратит ресурс сервиса.
-        guard let sub = turnplusSubscription else { return }
-        guard TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: sub.id) else {
-            return
-        }
+        guard tpNeedsCreds, let sub = tp else { return }
         SharedLogger.shared.log("[AppDebug] TURNPLUS: креды на исходе — обновляю при входе в приложение")
         await refreshTurnplus(forceCreds: false)
     }

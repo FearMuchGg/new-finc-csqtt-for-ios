@@ -214,19 +214,23 @@ struct TurnplusCredsCache: Codable {
         return Double(exp) - Date().timeIntervalSince1970
     }
 
+    /// Есть ли хотя бы один кред с адресом релея.
+    ///
+    /// 🚨 Без этой проверки набор с пустыми `urls` выглядел бы годным (срок
+    /// есть), гейт Connect пропустил бы его, а `writeTurnplusPool` молча ничего
+    /// не записал бы — и пул пошёл бы минтить креды старым путём. Срок без
+    /// адреса — это не кред, а строка.
+    var hasAddressableCred: Bool {
+        creds.values.contains { !$0.addresses.isEmpty }
+    }
+
     /// Запас, при котором креды ещё МОЖНО отдать туннелю.
     ///
-    /// Минута — не «сколько осталось жить», а страховка от гонки: пул должен
-    /// успеть поднять первое соединение до истечения. Требовать больше значит
-    /// отбрасывать полностью рабочие креды; требовать меньше — отдавать пулу
-    /// кред, который истечёт в момент установки соединения.
-    ///
-    /// 🍎 Почему не как в Android: там креды кладутся в память долгоживущего
-    /// процесса, а на iOS туннель поднимает Network Extension, которую система
-    /// может выгрузить в любой момент (jetsam, смена сети, блокировка экрана).
-    /// Поэтому запас считаем маленьким и проверяем ПЕРЕД стартом, а не
-    /// рассчитываем на то, что кто-то проверит позже.
-    static let usableMargin: TimeInterval = 60
+    /// Три минуты, а не одна: iOS может выгрузить расширение и поднять его
+    /// заново (jetsam, смена сети, блокировка экрана), и старту пула нужно
+    /// время — до тридцати соединений, DNS-relay, DTLS. Минута оставляла окно,
+    /// в котором кред истекал прямо во время установки.
+    static let usableMargin: TimeInterval = 180
 
     /// Порог «пора получить новые креды» — 30 минут остатка.
     ///
@@ -249,7 +253,9 @@ struct TurnplusCredsCache: Codable {
 
     /// Креды годны прямо сейчас.
     var isUsable: Bool {
-        guard let remaining else { return false }
+        // Срок есть И хотя бы один кред имеет адрес релея: набор без адресов
+        // бесполезен, даже если формально не истёк.
+        guard hasAddressableCred, let remaining else { return false }
         return remaining > Self.usableMargin
     }
 
@@ -291,6 +297,26 @@ struct TurnplusCredsCache: Codable {
 ///
 /// Один запрос отдаёт набор на все серверы подписки — креды привязаны к
 /// звонкам/релеям, а не к серверам, поэтому кэш общий.
+/// Сериализатор запросов кредов TURNPLUS.
+///
+/// 🚨 Один запрос обслуживает всех, кто попросил в этот момент: ожидающие
+/// получают тот же результат, а не второй запрос. Без него вход в приложение,
+/// нажатый Connect и «Update subscription» могли сходить к сервису трижды —
+/// тройной расход и три записи пула подряд, между которыми пул успевает
+/// увидеть новый набор посреди старта.
+actor TurnplusRefreshGate {
+    static let shared = TurnplusRefreshGate()
+    private var task: Task<TurnplusCredsCache, Error>?
+
+    func run(_ start: @escaping () async throws -> TurnplusCredsCache) async throws -> TurnplusCredsCache {
+        if let task { return try await task.value }
+        let t = Task { try await start() }
+        task = t
+        defer { task = nil }
+        return try await t.value
+    }
+}
+
 enum TurnplusCredsService {
 
     enum Failure: LocalizedError {
@@ -301,7 +327,7 @@ enum TurnplusCredsService {
 
         var errorDescription: String? {
             switch self {
-            case .noToken: return "Токен подписки не найден — обновите подписку."
+            case .noToken: return "Токен подписки не найден или недоступен в Keychain. Удалите и добавьте подписку заново."
             case .noCredsURL: return "В подписке нет адреса сервиса кредов."
             case .http(let code): return "Сервис кредов ответил HTTP \(code)."
             case .badBody: return "Ответ сервиса кредов не разбирается."
@@ -356,7 +382,39 @@ enum TurnplusCredsService {
         return cache.needsRefresh
     }
 
+    /// Метка последней НЕУДАЧНОЙ попытки (UserDefaults — переживает перезапуск).
+    private static let failureKey = "turnplusCredsFailureAt"
+
+    /// Пауза между попытками после неудачи.
+    static let failureCooldown: TimeInterval = 60
+
+    /// Сколько секунд назад провалилась последняя попытка (nil — не было).
+    static var lastFailureAge: TimeInterval? {
+        let ts = UserDefaults.standard.double(forKey: failureKey)
+        guard ts > 0 else { return nil }
+        return Date().timeIntervalSince1970 - ts
+    }
+
+    static var lastFailureStamp: Date? {
+        get {
+            let ts = UserDefaults.standard.double(forKey: failureKey)
+            guard ts > 0 else { return nil }
+            return Date(timeIntervalSince1970: ts)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue.timeIntervalSince1970, forKey: failureKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: failureKey)
+            }
+        }
+    }
+
     /// Обновляет креды, только если это действительно нужно (или просили явно).
+    ///
+    /// 🚨 Один запрос за раз и кулдаун после неудачи — см. TurnplusRefreshGate
+    /// и lastFailureAge. Серия переподключений в последние полчаса не должна
+    /// превращаться в серию запросов к сервису.
     @discardableResult
     static func refresh(subscription: Subscription, forceCreds: Bool) async throws -> TurnplusCredsCache? {
         if !forceCreds,
@@ -365,9 +423,24 @@ enum TurnplusCredsService {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: креды свежие — обновление не требуется")
             return nil
         }
-        let cache = try await fetchDirect(subscription: subscription)
-        apply(cache)
-        return cache
+        // Кулдаун применяем ТОЛЬКО когда в кэше есть годный набор: иначе
+        // подключаться будет нечем, и отказ от попытки лишь ухудшит дело.
+        if let age = lastFailureAge, age < failureCooldown,
+           TurnplusCredsCache.load()?.isUsable == true {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: прошлая попытка провалилась \(Int(age)) с назад — работаю на годном кэше")
+            return nil
+        }
+        do {
+            let cache = try await TurnplusRefreshGate.shared.run {
+                try await fetchDirect(subscription: subscription)
+            }
+            lastFailureStamp = nil
+            apply(cache)
+            return cache
+        } catch {
+            lastFailureStamp = Date()
+            throw error
+        }
     }
 
     /// Кладёт набор в кэш приложения и в пул расширения.

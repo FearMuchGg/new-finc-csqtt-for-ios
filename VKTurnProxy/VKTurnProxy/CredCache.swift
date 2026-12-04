@@ -259,10 +259,24 @@ enum CredCache {
     /// пометка cookie привела бы к тому, что пул в cookie-режиме счёл бы их
     /// своими, а в анонимном — отказался бы.
     static func writeTurnplusPool(_ cache: TurnplusCredsCache) {
-        guard let url = cacheURL else {
+        // 🚨 ДВА файла, а не один. csqtt держит СВОЙ пул —
+        // `creds-pool-csqtt.json` (WireGuardBridge/csqtt_bridge.go) — и в режиме
+        // подписки он оставался пустым: набор TURNPLUS писался только в
+        // `creds-pool.json`. Тогда csqtt-пул шёл минтить креды по ПУСТОЙ
+        // VK-ссылке, VK отвечал 9005 «anonymous calls are disabled», и туннель
+        // останавливался с «VK call link is unusable» — при том что на главном
+        // экране висели рабочие 8 кредов.
+        //
+        // 🎯 Обе генерации — 2.1.9 и 2.5 — читают ОДИН и тот же файл:
+        // `csqtt_bridge.go` задаёт cachePath один раз, а `gen25` меняет только
+        // MTU, число воркеров и протокол. Поэтому второй записи (отдельного
+        // файла под 2.5) не нужно — этот фикс покрывает обе.
+        guard let dir = AppGroup.containerURL else {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: нет App Group контейнера — пул не заполнен")
             return
         }
+        let urls = [dir.appendingPathComponent("creds-pool.json"),
+                    dir.appendingPathComponent("creds-pool-csqtt.json")]
         var entries: [CredCacheEntry] = []
         // Порядок ключей словаря нестабилен, а слоты должны быть стабильны
         // между запусками — сортируем по коду.
@@ -286,12 +300,23 @@ enum CredCache {
             mode: modeAnon,
             creds: entries,
             relay_used_at: nil)
-        do {
-            let data = try JSONEncoder().encode(file)
-            try data.write(to: url, options: .atomic)
-            SharedLogger.shared.log("[AppDebug] TURNPLUS: \(entries.count) кредов записаны в пул")
-        } catch {
-            SharedLogger.shared.log("[AppDebug] TURNPLUS: запись пула не удалась: \(error.localizedDescription)")
+        // Один и тот же JSON — обоим пулам: формат у них общий
+        // (credCacheFile v2, mode=anon), различается только имя файла. Поэтому
+        // ошибку пишем на каждый путь отдельно: если один контейнер недоступен,
+        // второй всё равно получит набор.
+        guard let data = try? JSONEncoder().encode(file) else {
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: не удалось сериализовать пул")
+            return
         }
+        var written = 0
+        for url in urls {
+            do {
+                try data.write(to: url, options: .atomic)
+                written += 1
+            } catch {
+                SharedLogger.shared.log("[AppDebug] TURNPLUS: запись \(url.lastPathComponent) не удалась: \(error.localizedDescription)")
+            }
+        }
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: \(entries.count) кредов записаны в пул (\(written)/\(urls.count) файла)")
     }
 }

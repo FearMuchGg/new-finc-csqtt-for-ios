@@ -208,10 +208,43 @@ struct TurnplusCredsCache: Codable {
         creds.values.map(\.exp).min()
     }
 
+    /// Сколько секунд осталось до истечения самого раннего креда.
+    var remaining: TimeInterval? {
+        guard let exp = earliestExpiry else { return nil }
+        return Double(exp) - Date().timeIntervalSince1970
+    }
+
+    /// Запас, при котором креды ещё МОЖНО отдать туннелю.
+    ///
+    /// Минута — не «сколько осталось жить», а страховка от гонки: пул должен
+    /// успеть поднять первое соединение до истечения. Требовать больше значит
+    /// отбрасывать полностью рабочие креды; требовать меньше — отдавать пулу
+    /// кред, который истечёт в момент установки соединения.
+    static let usableMargin: TimeInterval = 60
+
+    /// Порог «пора получить новые креды» — 30 минут остатка.
+    ///
+    /// 🎯 Число взято из android-open (`vkTeamsBgFallbackThreshold = 30 min`):
+    /// там это остаток, ниже которого креды считаются «на исходе». Специфика
+    /// iOS в другом: периодического опроса каждые 5 минут у нас НЕТ (фоновый
+    /// таймер в приложении будил бы сеть ради 8 пар строк), поэтому решение
+    /// принимается в точках входа — Connect и «Update subscription». Порог при
+    /// этом тот же: начинать туннель с кредом, которому жить две минуты,
+    /// бессмысленно — первая же смена слота упрётся в истечение.
+    static let refreshMargin: TimeInterval = 30 * 60
+
+    /// Креды годны прямо сейчас.
     var isUsable: Bool {
-        guard let exp = earliestExpiry else { return false }
-        // Запас 5 минут: пул должен успеть подняться до истечения.
-        return Double(exp) - Date().timeIntervalSince1970 > 300
+        guard let remaining else { return false }
+        return remaining > Self.usableMargin
+    }
+
+    /// Креды пора обновить: истекли, срок неизвестен или остаток меньше
+    /// `refreshMargin`. Отдельно от `isUsable`, потому что «можно
+    /// использовать» и «стоит обновить заранее» — разные вопросы.
+    var needsRefresh: Bool {
+        guard let remaining else { return true }
+        return remaining < Self.refreshMargin
     }
 
     static var fileURL: URL? {
@@ -300,7 +333,11 @@ enum TurnplusCredsService {
     /// квоту и создавал новый звонок на ровном месте.
     static func needsCreds(_ cache: TurnplusCredsCache?, subscriptionID: UUID) -> Bool {
         guard let cache, cache.subscriptionID == subscriptionID else { return true }
-        return !cache.isUsable
+        // 🎯 Обновляем заранее (остаток < refreshMargin), а не в последние
+        // пять минут: кред, которому жить меньше получаса, всё ещё рабочий,
+        // но начинать с ним туннель — значит гарантированно упереться в его
+        // истечение на первой же смене слота.
+        return cache.needsRefresh
     }
 
     /// Обновляет креды, только если это действительно нужно (или просили явно).

@@ -14,6 +14,9 @@ struct ServerEditView: View {
     @ObservedObject private var store = ServerStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ServerProfile
+    /// «Включено, но подписки нет» — предупреждение рядом с тумблером кредов.
+    /// Не в `draft`: это производное от состояния хранилища, а не настройка.
+    @State private var credsWarning: String?
 
     // Global (not per-server) — read only to compute the cookie-mode conn cap.
     @AppStorage("vkLink") private var vkLink = ""
@@ -194,6 +197,47 @@ struct ServerEditView: View {
                 Stepper(connectionsLabel, value: $draft.numConnections, in: 1...connectionsUpperBound)
                 Stepper("Cred pool cooldown: \(draft.credPoolCooldownSeconds) s",
                         value: $draft.credPoolCooldownSeconds, in: 30...600, step: 30)
+            }
+
+            // Источник TURN-кредов: свои данные (VK-ссылка / VK-аккаунт /
+            // ОК-ссылки — всё это глобальные поля Настроек) либо готовый набор
+            // из подписки TURNPLUS.
+            //
+            // 🎯 Флаг ПЕР-СЕРВЕРНЫЙ, а набор кредов — ОДИН на приложение:
+            // подписка одна (SubscriptionStore.add не даёт добавить вторую),
+            // поэтому сервер не выбирает, КАКУЮ подписку взять, а только
+            // «брать ли готовое из неё». Выключен — сервер работает на своих
+            // данных ровно так, как до появления поля.
+            //
+            // Почему здесь, а не в Transport: Transport отвечает на вопрос
+            // «куда идёт туннель», а этот переключатель — «откуда берутся
+            // креды для TURN». Разные вопросы, и лимит ViewBuilder у Transport
+            // уже выбран (10 детей).
+            Section {
+                Toggle("Take credentials from subscription", isOn: $draft.useSubscriptionCreds)
+                    // Однопараметрическая форма onChange: deployment target 15/16,
+                    // а форма с двумя аргументами объявлена только в iOS 17.
+                    .onChange(of: draft.useSubscriptionCreds) { on in
+                        // Включили, а подписки нет — говорим об этом СРАЗУ, а
+                        // не на Connect: пустой пул выглядел бы как «сервер
+                        // недоступен», хотя дело в отсутствующей подписке.
+                        if on && SubscriptionStore.shared.turnplusSubscription == nil {
+                            credsWarning = "TURNPLUS-подписка не добавлена. Добавьте её в Настройках → Subscriptions."
+                        } else {
+                            credsWarning = nil
+                        }
+                    }
+                // Предупреждение живёт рядом с тумблером: включённый режим без
+                // подписки — это состояние, из которого Connect не выйдет.
+                if let credsWarning {
+                    Text(credsWarning)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            } header: {
+                Text("TURN credentials")
+            } footer: {
+                Text("On: the tunnel takes its TURN credentials from the TURNPLUS subscription (all its servers share one set). VK link, VK account and OK links are not used in this mode. Off: the server mints credentials from its own data, as before.")
             }
 
             // WireGuard keys/address are user-entered for Legacy / SRTP /

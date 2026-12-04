@@ -38,23 +38,14 @@ struct Subscription: Codable, Identifiable, Equatable {
     /// НЕ токен: токен живёт в Keychain (TurnplusTokenStore).
     var credsUrl: String? = nil
 
-    /// Ссылка/UUID комнаты Cups.online. Пусто — режим комнаты недоступен.
-    var cupsRoom: String? = nil
-
-    /// Куда ходить за кредами: "direct" (напрямую) или "cups" (через комнату).
-    var credsTransport: String? = nil
-
-    /// Область действия комнаты: "all" (всегда) или "initial" (только первые).
-    var cupsScope: String? = nil
-
-    /// Первичные креды уже получены через комнату — для `cupsScope == "initial"`.
-    /// Переживает перезапуск: иначе «первичные» запрашивались бы каждый раз.
-    var primaryFetched: Bool? = nil
+    // 🚨 Полей комнаты Cups.online здесь больше нет (cupsRoom / credsTransport /
+    // cupsScope / primaryFetched): канал так и не был подключён, и UI держал
+    // переключатель, который мог ответить только «не подключено». Креды
+    // TURNPLUS берутся прямым запросом к credsUrl с токеном из Keychain.
+    // Старые сохранения с этими ключами читаются как обычно: Codable
+    // игнорирует незнакомые поля.
 
     var isTurnplus: Bool { kind == Turnplus.kind }
-
-    /// Показывать ли запросы через комнату в UI.
-    var usesCups: Bool { isTurnplus && (credsTransport ?? "direct") == "cups" }
 
     /// THE device identity for this whole subscription. Every server it
     /// produces carries this value, so a provider that binds an account to one
@@ -207,7 +198,7 @@ struct TurnplusCredsFile: Codable {
 struct TurnplusCredsCache: Codable {
     var version: Int = 1
     var subscriptionID: UUID?
-    var source: String            // "direct" | "cups"
+    var source: String            // "direct" (единственный путь запроса кредов)
     var fetchedAt: Int64
     var creds: [String: TurnplusCred]
 

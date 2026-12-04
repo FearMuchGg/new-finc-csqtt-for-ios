@@ -336,8 +336,6 @@ final class SubscriptionStore: ObservableObject {
         if !TurnplusTokenStore.save(meta.token) {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: не удалось сохранить токен в Keychain")
         }
-        if sub.credsTransport == nil { sub.credsTransport = "direct" }
-        if sub.cupsScope == nil { sub.cupsScope = "all" }
         SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана, credsUrl=\(meta.credsUrl), token=\(TurnplusTokenStore.masked(meta.token))")
     }
 

@@ -634,12 +634,39 @@ class TunnelManager: ObservableObject {
             var seedAddresses: [String] = []
 
             if config.useTurnplusCreds {
-                // ── TURNPLUS: креды уже получены из подписки ─────────────────
+                // ── TURNPLUS: креды из подписки ──────────────────────────────
                 // Никакой предпробы VK/ОК: набор лежит в общем кэше подписки и
                 // уже записан в creds-pool.json, откуда пул его прочитает при
                 // старте. Пустая VK-ссылка здесь штатна, а проба с ней дала бы
                 // ложное «звонок недоступен».
-                SharedLogger.shared.log("[AppDebug] TURNPLUS: предпробa пропущена — креды из кэша подписки")
+                //
+                // 🚨 Проверка кэша ДО старта туннеля. Без неё пустой кэш уходил
+                // в Go: пул не находил ни одного креда, шёл за ними СТАРЫМ
+                // путём (VK + капча) и падал через пять попыток — хотя режим
+                // подписки VK не использует вовсе. Ровно это и выглядело как
+                // «не удалось получить креды после 5 попыток captcha» при
+                // включённом тумблере TURNPLUS.
+                guard let sub = SubscriptionStore.shared.turnplusSubscription else {
+                    errorMessage = "Подписка TURNPLUS не добавлена. Добавьте её: Настройки → Subscriptions."
+                    return
+                }
+                if TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: sub.id) {
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: креды отсутствуют или истекли — запрашиваю перед стартом")
+                    do {
+                        // forceCreds: true — мы уже знаем, что текущих нет или
+                        // они просрочены, поэтому «свежие, не трогать» здесь
+                        // неприменимо.
+                        _ = try await TurnplusCredsService.refresh(subscription: sub, forceCreds: true)
+                    } catch {
+                        errorMessage = "Не удалось получить креды TURNPLUS: \(error.localizedDescription)"
+                        return
+                    }
+                }
+                guard let cache = TurnplusCredsCache.load(), cache.isUsable else {
+                    errorMessage = "Креды TURNPLUS недействительны. Обновите подписку: Настройки → Subscriptions → TURNPLUS."
+                    return
+                }
+                SharedLogger.shared.log("[AppDebug] TURNPLUS: креды из кэша подписки — \(cache.creds.count) шт., source=\(cache.source)")
             } else if config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────
                 // No captcha here. Ensure a valid logged-in cookie (show the

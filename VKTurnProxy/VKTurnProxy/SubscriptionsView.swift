@@ -64,35 +64,6 @@ struct SubscriptionsView: View {
                     // Креды общие на всю подписку (привязаны к звонкам), поэтому
                     // настройки живут здесь, а не в карточке каждого сервера.
                     if sub.isTurnplus {
-                        Toggle("Get credentials via Cups.online", isOn: Binding(
-                            get: { (sub.credsTransport ?? "direct") == "cups" },
-                            set: { on in
-                                var s = sub
-                                s.credsTransport = on ? "cups" : "direct"
-                                store.replace(s)
-                            }))
-
-                        if (sub.credsTransport ?? "direct") == "cups" {
-                            Toggle("Only initial credentials via room", isOn: Binding(
-                                get: { (sub.cupsScope ?? "all") == "initial" },
-                                set: { on in
-                                    var s = sub
-                                    s.cupsScope = on ? "initial" : "all"
-                                    store.replace(s)
-                                }))
-
-                            TextField("Cups.online room link", text: Binding(
-                                get: { sub.cupsRoom ?? "" },
-                                set: { value in
-                                    var s = sub
-                                    s.cupsRoom = value
-                                    store.replace(s)
-                                }))
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption)
-                        }
-
                         Button {
                             Task { await requestTurnplusCreds(sub) }
                         } label: {
@@ -309,29 +280,20 @@ struct SubscriptionsView: View {
 
     /// Запрос кредов TURNPLUS и раскладка их по пулу.
     ///
-    /// Режим `direct` работает сразу. Режим `cups` требует серверного моста,
-    /// которого в этой сборке ещё нет: честно сообщаем об этом, а не ходим
-    /// напрямую в нарушение выбранного режима.
+    /// 🚨 Здесь ОДИН путь — прямой запрос к сервису кредов с токеном из
+    /// Keychain. Канала через комнату Cups.online больше нет: он так и не был
+    /// подключён, а держать в UI переключатель, который гарантированно отвечает
+    /// «не подключено», — значит обещать функцию, которой нет.
     @MainActor
     private func requestTurnplusCreds(_ sub: Subscription) async {
         busy = true
         error = nil
         defer { busy = false }
 
-        if (sub.credsTransport ?? "direct") == "cups" {
-            let room = (sub.cupsRoom ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            error = room.isEmpty
-                ? "Укажите ссылку на комнату Cups.online."
-                : "Канал Cups.online ещё не подключён в этой сборке: запустите серверный мост и обновите приложение. Пока выключите «Get credentials via Cups.online» — тогда креды запрашиваются напрямую."
-            return
-        }
-
         do {
             let cache = try await TurnplusCredsService.fetchDirect(subscription: sub)
             TurnplusCredsService.apply(cache)
-            var s = sub
-            if (sub.cupsScope ?? "all") == "initial" { s.primaryFetched = true }
-            store.replace(s)
+            info = "Получено \(cache.creds.count) кредов."
         } catch {
             self.error = error.localizedDescription
         }

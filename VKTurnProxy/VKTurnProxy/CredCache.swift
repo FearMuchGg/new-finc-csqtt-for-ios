@@ -240,7 +240,13 @@ enum CredCache {
             return (entry.address, entry.username, entry.password)
         }
 
-        /// Записывает креды подписки TURNPLUS в `creds-pool.json` — файл, который
+        if !skipReasons.isEmpty {
+            SharedLogger.shared.log("[AppDebug] CredCache: no usable cached cred — skipped: \(skipReasons.joined(separator: ", "))")
+        }
+        return nil
+    }
+
+    /// Записывает креды подписки TURNPLUS в `creds-pool.json` — файл, который
     /// Go-пул читает при старте расширения.
     ///
     /// Зачем так, а не новым API моста: пул уже умеет подхватывать кэш с диска

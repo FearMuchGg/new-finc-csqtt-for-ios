@@ -56,17 +56,12 @@ struct ServerPickerMenu: View {
                 }
             }
 
+            // 🚫 Массового «Refresh subscriptions» здесь больше нет. Все действия
+            // с подпиской — список серверов, креды, устройство, удаление —
+            // собраны в её карточке (Настройки → Subscriptions), и единственная
+            // дверь туда отсюда — «Manage subscriptions…». Кнопка «обновить всё»
+            // дублировала карточку, при этом креды не трогала вовсе.
             Section {
-                Button {
-                    Task { await subscriptions.refreshAll(force: true) }
-                } label: {
-                    Label(subscriptions.refreshing.isEmpty
-                          ? LocalizedStringKey("Refresh subscriptions")
-                          : LocalizedStringKey("Refreshing…"),
-                          systemImage: "arrow.clockwise")
-                }
-                .disabled(!subscriptions.refreshing.isEmpty)
-
                 Button {
                     showSubscriptions = true
                 } label: {

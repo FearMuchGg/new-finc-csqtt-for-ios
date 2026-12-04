@@ -183,22 +183,6 @@ final class SubscriptionStore: ObservableObject {
         }
     }
 
-    func refreshAll(force: Bool = false) async {
-        for sub in subscriptions where sub.enabled {
-            if !force, let last = sub.lastUpdated,
-               Date().timeIntervalSince(last) < 6 * 60 * 60 { continue }
-            // 🎯 TURNPLUS-подписка обновляется ТЕМ ЖЕ путём, что и кнопка в её
-            // карточке: серверы всегда, креды — только если истекли. Иначе
-            // «обновить всё» из селектора оставляло бы креды просроченными:
-            // список серверов свежий, а Connect упирается в гейт кредов.
-            if sub.isTurnplus {
-                await refreshTurnplus(forceCreds: false)
-            } else {
-                await refresh(sub.id)
-            }
-        }
-    }
-
     /// Called from the server menu on open: a user who just added or changed a
     /// server on the panel expects to see it without a relaunch.
     func refreshIfStale(maxAge: TimeInterval = 15 * 60) async {

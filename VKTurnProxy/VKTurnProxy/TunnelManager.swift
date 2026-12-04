@@ -667,6 +667,18 @@ class TunnelManager: ObservableObject {
                     return
                 }
                 SharedLogger.shared.log("[AppDebug] TURNPLUS: креды из кэша подписки — \(cache.creds.count) шт., source=\(cache.source)")
+                // Seed для слота 0 из того же набора. Пул и так прочитает
+                // creds-pool.json, но с готовым seed первое соединение
+                // поднимается сразу, без холодного чтения файла. Порядок ключей
+                // словаря нестабилен — сортируем, как и при записи пула.
+                if let key = cache.creds.keys.sorted().first,
+                   let cred = cache.creds[key] {
+                    let addrs = cred.addresses
+                    if let addr = addrs.first {
+                        seededTURN = (addr, cred.u, cred.p)
+                        seedAddresses = addrs
+                    }
+                }
             } else if config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────
                 // No captcha here. Ensure a valid logged-in cookie (show the
@@ -848,7 +860,15 @@ class TunnelManager: ObservableObject {
             }
             } // end anonymous path (`else` of `if config.useCookieAuth`)
 
-            guard let seeded = seededTURN else {
+            // 🚨 Guard только для режимов, где креды ДОБЫВАЮТСЯ предпробой.
+            // В режиме TURNPLUS креды уже лежат в creds-pool.json (их получили
+            // выше), и seed — необязательное ускорение, а не условие старта.
+            // Раньше этот guard считал отсутствие seed провалом предпробы и
+            // печатал «не удалось получить креды после 5 попыток captcha»
+            // буквально в ту же миллисекунду, когда в лог легли 8 полученных
+            // кредов, — и Connect обрывался, хотя всё нужное уже было.
+            let seeded = seededTURN
+            if !config.useTurnplusCreds, seeded == nil {
                 SharedLogger.shared.log("[AppDebug] pre-bootstrap: exhausted 5 attempts without success")
                 errorMessage = "Не удалось получить креды после 5 попыток captcha"
                 return

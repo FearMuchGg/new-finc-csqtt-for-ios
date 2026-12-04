@@ -23,6 +23,14 @@ final class SubscriptionStore: ObservableObject {
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var refreshing: Set<UUID> = []
 
+    /// Идёт ли уже автоматическая проверка при входе в приложение.
+    ///
+    /// 🍎 `.task` (холодный старт) и переход в `.active` срабатывают почти
+    /// одновременно. Без этого флага два прохода успевали оба увидеть
+    /// «креды на исходе» и дважды сходить к сервису кредов — двойной расход
+    /// и два новых набора вместо одного.
+    private var autoRefreshInFlight = false
+
     private let d = UserDefaults.standard
     private let key = "subscriptions_v1"
 
@@ -190,6 +198,37 @@ final class SubscriptionStore: ObservableObject {
             if let last = sub.lastUpdated, Date().timeIntervalSince(last) < maxAge { continue }
             await refresh(sub.id)
         }
+    }
+
+    /// Проверка «пора обновить» при входе в приложение.
+    ///
+    /// 🍎 Специфика iOS: пока приложение закрыто, креды не обновляет никто —
+    /// фонового цикла здесь нет, а VPN-расширение живёт только пока поднят
+    /// туннель. Значит единственный момент, когда можно дозапросить, — вход
+    /// в приложение (холодный старт или возврат из фона). Кнопки в карточке
+    /// остаются, но помнить про них не нужно: если набор TURNPLUS на исходе,
+    /// он обновляется здесь сам, до того как человек нажмёт Connect.
+    ///
+    /// 🚫 Ошибки наверх не идут: неудача не должна показывать красный текст
+    /// на главном экране, пока в кэше есть годные креды. Причину человек
+    /// увидит при Connect, если она действительно помешает.
+    @MainActor
+    func autoRefreshIfNeeded() async {
+        // Один проход за раз: см. autoRefreshInFlight.
+        guard !autoRefreshInFlight else { return }
+        autoRefreshInFlight = true
+        defer { autoRefreshInFlight = false }
+        // Обычные подписки: только список серверов и только если он старый —
+        // дешёвый GET, но и его не делаем на каждый вход.
+        await refreshIfStale(maxAge: 60 * 60)
+        // TURNPLUS: креды — только когда остаток меньше refreshMargin.
+        // Свежие не перезапрашиваем: каждый запрос тратит ресурс сервиса.
+        guard let sub = turnplusSubscription else { return }
+        guard TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: sub.id) else {
+            return
+        }
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: креды на исходе — обновляю при входе в приложение")
+        await refreshTurnplus(forceCreds: false)
     }
 
     func resetDevice(_ id: UUID) {

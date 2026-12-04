@@ -651,15 +651,26 @@ class TunnelManager: ObservableObject {
                     return
                 }
                 if TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: sub.id) {
-                    SharedLogger.shared.log("[AppDebug] TURNPLUS: креды отсутствуют или истекли — запрашиваю перед стартом")
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: креды отсутствуют или истекают — запрашиваю перед стартом")
                     do {
                         // forceCreds: true — мы уже знаем, что текущих нет или
-                        // они просрочены, поэтому «свежие, не трогать» здесь
+                        // они на исходе, поэтому «свежие, не трогать» здесь
                         // неприменимо.
                         _ = try await TurnplusCredsService.refresh(subscription: sub, forceCreds: true)
                     } catch {
-                        errorMessage = "Не удалось получить креды TURNPLUS: \(error.localizedDescription)"
-                        return
+                        // 🍎 Специфика iOS: обновление — единственная сетевая
+                        // операция перед стартом, а сеть здесь может быть хуже
+                        // некуда (человек только что включил VPN в метро, или
+                        // сервис кредов лежит). Если в кэше ещё есть годные
+                        // креды — поднимаем туннель на них, а не показываем
+                        // ошибку: они живут часами, и следующая попытка
+                        // обновиться будет при следующем Connect.
+                        if let fresh = TurnplusCredsCache.load(), fresh.isUsable {
+                            SharedLogger.shared.log("[AppDebug] TURNPLUS: обновить не удалось (\(error.localizedDescription)) — работаю на годном кэше")
+                        } else {
+                            errorMessage = "Не удалось получить креды TURNPLUS: \(error.localizedDescription)"
+                            return
+                        }
                     }
                 }
                 guard let cache = TurnplusCredsCache.load(), cache.isUsable else {

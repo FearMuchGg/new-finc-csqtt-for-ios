@@ -199,6 +199,14 @@ private struct MainNavigationLinks: View {
 private struct ActiveServerControls: View {
     @ObservedObject private var store = ServerStore.shared
 
+    /// Фаза сцены — только чтобы поймать ВОЗВРАТ в приложение: у iOS нет
+    /// фонового цикла, в котором можно было бы обновить креды TURNPLUS, и
+    /// единственные моменты, когда это уместно, — появление экрана и переход
+    /// в `.active`. Живёт здесь, а не в `ContentView`: там любое новое
+    /// наблюдение перерисовывает тело с `NavigationView` и сносит открытый
+    /// экран (build 177, GitHub #65).
+    @Environment(\.scenePhase) private var scenePhase
+
     /// Observed rather than passed-and-read: this body branches on
     /// `tunnel.status`, and SwiftUI may skip re-evaluating a child whose stored
     /// properties are unchanged — which a class reference is, by definition.
@@ -467,6 +475,16 @@ private struct ActiveServerControls: View {
             .disabled(connectBlocked)
         }
         .frame(maxWidth: .infinity)
+        // 🍎 «Обновить в фоне» по-ios-овски: пока приложение закрыто, креды не
+        // обновляет никто (нет фонового цикла, а расширение живёт только с
+        // поднятым туннелем). Поэтому проверка идёт на каждый вход в
+        // приложение — холодный старт здесь и возврат из фона ниже. Если набор
+        // TURNPLUS на исходе, он дозапрашивается сам, ещё до Connect.
+        .task { await SubscriptionStore.shared.autoRefreshIfNeeded() }
+        .onChange(of: scenePhase) { phase in
+            guard phase == .active else { return }
+            Task { await SubscriptionStore.shared.autoRefreshIfNeeded() }
+        }
     }
 }
 

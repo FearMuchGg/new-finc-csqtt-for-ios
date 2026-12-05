@@ -84,6 +84,20 @@ struct SubscriptionsView: View {
                         }
                         .disabled(busy)
 
+                        // 🎯 Только список серверов: один GET подписки, без
+                        // обращения к сервису кредов. Нужно, когда на панели
+                        // поменялись серверы (новый порт, новый адрес), а креды
+                        // ещё свежие — «Update subscription» в этом случае
+                        // сделал бы то же самое, но с проверкой кредов, а
+                        // «Request credentials» потратил бы запрос зря.
+                        Button {
+                            Task { await store.refresh(sub.id) }
+                        } label: {
+                            Label(busy ? "Refreshing…" : "Refresh servers only",
+                                  systemImage: "arrow.clockwise")
+                        }
+                        .disabled(busy)
+
                         if let cache = TurnplusCredsCache.load(),
                            cache.subscriptionID == sub.id,
                            let exp = cache.earliestExpiry {

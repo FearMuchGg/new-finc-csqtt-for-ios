@@ -23,6 +23,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -53,7 +55,13 @@ func vkTeamsHTTP() *http.Client {
 
 // fetchVKTeamsCreds проходит гостевой вход VK Teams и возвращает один набор
 // TURN-кредов (username/password/адреса), пригодный для пула.
-func fetchVKTeamsCreds(ctx context.Context) (*TURNCreds, error) {
+//
+// markerPath — куда положить след попытки (пусто — не пишем). След пишется на
+// ЛЮБОМ исходе: «ok» с адресами и сроком либо «fail» с причиной. Только так
+// приложение может отличить «креды действительно пришли из VK Teams» от
+// «fallback пробовали и не смогли».
+func fetchVKTeamsCreds(ctx context.Context, markerPath string) (creds *TURNCreds, err error) {
+	defer func() { writeVKTeamsOutcome(markerPath, creds, err) }()
 	client := vkTeamsHTTP()
 	now := time.Now()
 	deviceID := uuid.NewString()
@@ -332,6 +340,72 @@ func intOf(v any) int {
 // vkTeamsReqID — идентификатор запроса вида "<unix>.<counter>".
 func vkTeamsReqID(now time.Time) string {
 	return fmt.Sprintf("%d.%06d", now.Unix(), now.Nanosecond()/1000)
+}
+
+// vkTeamsFallbackMark — след ПОПЫТКИ fallback на диске.
+//
+// 🎯 Приложение показывает точное состояние: «взялись» (ok, адреса, срок) или
+// «не взялись» (fail, причина). Наличие файла само по себе ничего не значит —
+// только поле status вместе с временем и сроком.
+type vkTeamsFallbackMark struct {
+	Status    string   `json:"status"`               // "ok" | "fail"
+	At        int64    `json:"at"`                   // когда была попытка (unix)
+	ExpiresAt int64    `json:"expires_at,omitempty"` // срок креда (unix), только ok
+	Addresses []string `json:"addresses,omitempty"`  // нормализованные host:port, только ok
+	Tool      string   `json:"tool"`                 // "vk-teams"
+	Error     string   `json:"error,omitempty"`      // причина, только fail
+}
+
+// writeVKTeamsOutcome пишет маркер на любом исходе. Ошибка записи не влияет на
+// работу: это диагностика.
+func writeVKTeamsOutcome(path string, creds *TURNCreds, err error) {
+	if path == "" {
+		return
+	}
+	mark := vkTeamsFallbackMark{At: time.Now().Unix(), Tool: "vk-teams"}
+	if err != nil {
+		mark.Status = "fail"
+		mark.Error = err.Error()
+	} else if creds != nil && len(creds.Addresses) > 0 {
+		mark.Status = "ok"
+		mark.ExpiresAt = expiryUnix(creds.Username)
+		mark.Addresses = creds.Addresses
+	} else {
+		mark.Status = "fail"
+		mark.Error = "пустой набор кредов"
+	}
+	data, marshalErr := json.Marshal(mark)
+	if marshalErr != nil {
+		log.Printf("vkteams: маркер не сериализуется: %v", marshalErr)
+		return
+	}
+	tmp := path + ".tmp"
+	if writeErr := os.WriteFile(tmp, data, 0o644); writeErr != nil {
+		log.Printf("vkteams: маркер не записан: %v", writeErr)
+		return
+	}
+	if renameErr := os.Rename(tmp, path); renameErr != nil {
+		log.Printf("vkteams: маркер не переименован: %v", renameErr)
+	}
+}
+
+// vkTeamsMarkerPath — файл маркера рядом с файлом пула (общий App Group).
+// Пустой cachePath означает «персистентность выключена» — тогда и маркера нет.
+func vkTeamsMarkerPath(cachePath string) string {
+	if cachePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(cachePath), "vkteams-fallback.json")
+}
+
+// expiryUnix вытаскивает unix-срок из username "<exp>:<key>"; 0 — не разобрать.
+func expiryUnix(username string) int64 {
+	if i := strings.IndexByte(username, ':'); i > 0 {
+		if exp, err := strconv.ParseInt(username[:i], 10, 64); err == nil {
+			return exp
+		}
+	}
+	return 0
 }
 
 // expiryText печатает срок из username "<unix_exp>:<key>" для лога; сами

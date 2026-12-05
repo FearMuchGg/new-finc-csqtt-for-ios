@@ -453,6 +453,66 @@ enum TurnplusCredsService {
     }
 }
 
+/// След попытки VK Teams fallback — его пишет Go-пул (`vkteams-fallback.json`).
+///
+/// 🎯 Зачем: приложение должно показывать ТОЧНОЕ состояние источника кредов, а
+/// не догадываться. Успех — «получены в HH:mm, N relay, до HH:mm»; неудача —
+/// «не получены в HH:mm, причина». Файл лежит в App Group, потому что пишет
+/// его другой процесс (расширение), а читает приложение.
+struct VKTeamsFallbackMark: Codable {
+    /// "ok" | "fail" — состояние попытки, а не «файл есть».
+    var status: String
+    var at: Int64?
+    var expires_at: Int64?
+    var addresses: [String]?
+    var tool: String?
+    var error: String?
+
+    static var fileURL: URL? {
+        AppGroup.containerURL?.appendingPathComponent("vkteams-fallback.json")
+    }
+
+    static func load() -> VKTeamsFallbackMark? {
+        guard let url = fileURL, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(VKTeamsFallbackMark.self, from: data)
+    }
+
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private var when: String {
+        guard let at else { return "?" }
+        return Self.clock.string(from: Date(timeIntervalSince1970: TimeInterval(at)))
+    }
+
+    private var until: String {
+        guard let expires_at else { return "?" }
+        return Self.clock.string(from: Date(timeIntervalSince1970: TimeInterval(expires_at)))
+    }
+
+    /// Креды из этой попытки ещё действуют.
+    var isValid: Bool {
+        guard status == "ok", let expires_at else { return false }
+        return expires_at > Int64(Date().timeIntervalSince1970)
+    }
+
+    /// Точная строка для карточки подписки.
+    var statusLine: String {
+        guard status == "ok" else {
+            let reason = (error?.isEmpty == false) ? error! : "причина не записана"
+            return "VK Teams: креды не получены в \(when) — \(reason)"
+        }
+        let relays = addresses?.count ?? 0
+        if !isValid {
+            return "VK Teams: креды получены в \(when), но истекли в \(until) — нужен новый запрос"
+        }
+        return "VK Teams: креды получены в \(when) · \(relays) relay · до \(until)"
+    }
+}
+
 enum TurnplusTokenStore {
     private static let service = "com.vkturnproxy.turnplus"
     private static let account = "creds-token"

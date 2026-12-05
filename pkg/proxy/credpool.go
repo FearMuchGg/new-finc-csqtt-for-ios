@@ -215,7 +215,7 @@ func (p *CredPool) standardFetch(cfg CredPoolConfig) func(bool, int) (string, *T
 			// отдаёт готовый набор из гостевой сессии VK Teams. Если ссылка
 			// есть, fallback не подменяет обычный путь: его ошибки остаются
 			// ошибками VK, а не поводом идти в обход.
-			c, err := fetchVKTeamsCreds(context.Background())
+			c, err := fetchVKTeamsCreds(context.Background(), vkTeamsMarkerPath(p.cp.cachePath))
 			if err != nil {
 				return "", nil, fmt.Errorf("vkteams fallback: %w", err)
 			}

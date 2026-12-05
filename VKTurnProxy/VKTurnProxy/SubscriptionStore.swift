@@ -142,7 +142,7 @@ final class SubscriptionStore: ObservableObject {
             // 🚨 Ошибка кредов — именно ошибка. Раньше она возвращалась одной
             // строкой «Серверы обновлены · креды: …», которую UI показывал как
             // нейтральную подсказку, и человек не замечал, что кредов нет.
-            return RefreshReport(text: "Серверы обновлены · креды: \(error.localizedDescription)",
+            return RefreshReport(text: "Серверы обновлены · креды: \(Self.friendlyRefreshError(error))",
                                  credsFailed: true)
         }
     }
@@ -152,6 +152,31 @@ final class SubscriptionStore: ObservableObject {
     struct RefreshReport {
         var text: String
         var credsFailed: Bool = false
+    }
+
+    /// Человеческий текст сетевой ошибки обновления подписки.
+    ///
+    /// 🍎 Специфика: в режиме белых списков домен сервиса подписки недоступен,
+    /// и URLSession отдаёт `secureConnectionFailed` (−1200) с системной
+    /// фразой «A TLS error caused the secure connection to fail». Пользователю
+    /// это читается как поломка приложения, хотя креды в это время приходят из
+    /// VK Teams. Различаем: TLS/сертификат — недоступность домена, остальное —
+    /// как есть.
+    static func friendlyRefreshError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .secureConnectionFailed, .serverCertificateUntrusted,
+                 .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+                 .serverCertificateHasUnknownRoot:
+                return "Сервис подписки недоступен в этой сети (TLS). Креды берутся из VK Teams."
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return "Нет связи с сервисом подписки. Креды берутся из VK Teams."
+            default:
+                break
+            }
+        }
+        return error.localizedDescription
     }
 
     private static func hhmm(_ exp: Int64) -> String {
@@ -204,7 +229,12 @@ final class SubscriptionStore: ObservableObject {
             SharedLogger.shared.log("[AppDebug] subscription refreshed: \(sub.hostLabel), "
                 + "\(final.count) server(s), one device \(sub.shortIdentity)")
         } catch {
-            subscriptions[index].lastError = error.localizedDescription
+            // 🚨 Серверы и креды НЕ трогаем: неудачное обновление не должно
+            // стирать рабочий набор. Меняется только текст ошибки — и он
+            // человеческий: в белых списках системное «A TLS error caused the
+            // secure connection to fail» читается как поломка, хотя это
+            // недоступность домена подписки, а креды идут из VK Teams.
+            subscriptions[index].lastError = Self.friendlyRefreshError(error)
             save()
             SharedLogger.shared.log("[AppDebug] subscription \(id.uuidString.prefix(8)) failed: "
                 + "\(error.localizedDescription)")

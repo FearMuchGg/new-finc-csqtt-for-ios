@@ -108,6 +108,18 @@ struct SubscriptionsView: View {
                         }
                         .disabled(busy || activeAction != nil)
 
+                        // 🎯 Точное состояние источника кредов VK Teams:
+                        // «получены в HH:mm · N relay · до HH:mm» либо
+                        // «не получены в HH:mm — причина». Строка появляется,
+                        // только если маркер реально записан пулом (значит
+                        // fallback действительно отработал), а не «вроде был».
+                        if let mark = VKTeamsFallbackMark.load() {
+                            Text(mark.statusLine)
+                                .font(.caption2)
+                                .foregroundStyle(mark.isValid ? Color.green
+                                                 : (mark.status == "ok" ? Color.orange : Color.red))
+                        }
+
                         if let cache = TurnplusCredsCache.load(),
                            cache.subscriptionID == sub.id,
                            let exp = cache.earliestExpiry {

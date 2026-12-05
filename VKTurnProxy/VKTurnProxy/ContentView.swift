@@ -242,19 +242,19 @@ private struct ActiveServerControls: View {
             return "Credentials come from your own data (VK call link / VK account)."
         }
         guard let cache = TurnplusCredsCache.load() else {
-            return "No TURNPLUS credentials yet — open Settings → Subscriptions → TURNPLUS and press “Request credentials”."
+            return "Креды: подписки ещё нет — Настройки → Subscriptions → TURNPLUS."
         }
-        guard let exp = cache.earliestExpiry else { return "TURNPLUS credentials: unknown expiry." }
+        guard let exp = cache.earliestExpiry else { return "Креды: подписка, срок неизвестен." }
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         let until = f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
         if !cache.isUsable {
-            return "Expired at \(until) — refresh in Settings → Subscriptions → TURNPLUS."
+            return "Креды: подписка истекла в \(until) — обновите в Настройках."
         }
         if cache.needsRefresh {
-            return "Valid until \(until) — expiring soon; it refreshes when you next open the app."
+            return "Креды: подписка · \(cache.creds.count) relay · до \(until) (скоро обновятся)"
         }
-        return "Valid until \(until) · \(cache.creds.count) TURN relays · source: \(cache.source)"
+        return "Креды: подписка · \(cache.creds.count) relay · до \(until)"
     }
 
     private var turnplusStatusColor: Color {
@@ -264,6 +264,25 @@ private struct ActiveServerControls: View {
         // зелёной за минуту до истечения.
         guard let cache = TurnplusCredsCache.load(), !cache.needsRefresh else { return .orange }
         return .green
+    }
+
+    /// Вторая строка рядом с первой: автономные креды VK Teams.
+    ///
+    /// 🎯 Показываем ОТДЕЛЬНО от подписки: это другой набор — свои адреса и
+    /// свой срок, и смешивать их в одной строке значит врать о происхождении.
+    /// `mark.compactLine` уже содержит «применены / не применены».
+    private var vkTeamsStatusLine: String? {
+        guard credsSource == Turnplus.sourceTurnplus else { return nil }
+        guard let mark = VKTeamsFallbackMark.load() else {
+            return "Креды: VK Teams ещё не использовался"
+        }
+        return mark.isValid ? mark.compactLine : mark.statusLine
+    }
+
+    private var vkTeamsStatusColor: Color {
+        guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
+        guard let mark = VKTeamsFallbackMark.load() else { return .secondary }
+        return mark.isValid ? .green : (mark.status == "ok" ? .orange : .red)
     }
 
     /// Правдиво ли текущая сессия отражает тумблер. Смена источника кредов
@@ -389,6 +408,16 @@ private struct ActiveServerControls: View {
                     .font(.caption2)
                     .foregroundColor(turnplusStatusColor)
                     .fixedSize(horizontal: false, vertical: true)
+
+                // Вторая строка: автономный набор VK Teams, если он есть.
+                // Отдельно от подписки — это другой источник со своим сроком
+                // и своим числом релеев (см. vkTeamsStatusLine).
+                if let vkLine = vkTeamsStatusLine {
+                    Text(vkLine)
+                        .font(.caption2)
+                        .foregroundColor(vkTeamsStatusColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if transportSwitchNeedsReconnect {
                     Text("Reconnect to apply the credential source.")

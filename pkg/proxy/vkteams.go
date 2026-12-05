@@ -302,9 +302,9 @@ func writeVKTeamsPool(cachePath string, creds *TURNCreds, mode string) error {
 	if cachePath == "" || creds == nil || len(creds.Addresses) == 0 {
 		return nil
 	}
-	entries := make([]credCacheEntry, 0, len(creds.Addresses))
+	newEntries := make([]credCacheEntry, 0, len(creds.Addresses))
 	for i, addr := range creds.Addresses {
-		entries = append(entries, credCacheEntry{
+		newEntries = append(newEntries, credCacheEntry{
 			Slot:      i,
 			Address:   addr,
 			Addresses: creds.Addresses,
@@ -312,9 +312,20 @@ func writeVKTeamsPool(cachePath string, creds *TURNCreds, mode string) error {
 			Password:  creds.Password,
 		})
 	}
+	now := time.Now().Unix()
+	csqttPath := filepath.Join(filepath.Dir(cachePath), "creds-pool-csqtt.json")
+	// 🚨 Не затираем живые креды: если в файлах пула есть неистёкшие записи
+	// (например, набор подписки), fallback добавляет свои в свободные слоты,
+	// а не заменяет файл целиком. Иначе ручной запрос в момент, когда минтер
+	// просто недоступен, уничтожил бы рабочий набор.
+	entries := newEntries
+	keep := append(livePoolEntries(cachePath, mode, now), livePoolEntries(csqttPath, mode, now)...)
+	if len(keep) > 0 {
+		entries = mergePoolEntries(keep, newEntries)
+	}
 	file := credCacheFile{
 		Version: credCacheVersion,
-		SavedAt: time.Now().Unix(),
+		SavedAt: now,
 		Mode:    mode,
 		Creds:   entries,
 	}
@@ -324,7 +335,7 @@ func writeVKTeamsPool(cachePath string, creds *TURNCreds, mode string) error {
 	}
 	paths := []string{
 		cachePath,
-		filepath.Join(filepath.Dir(cachePath), "creds-pool-csqtt.json"),
+		csqttPath,
 	}
 	var firstErr error
 	for _, path := range paths {
@@ -344,6 +355,95 @@ func writeVKTeamsPool(cachePath string, creds *TURNCreds, mode string) error {
 		}
 	}
 	return firstErr
+}
+
+// livePoolEntries — неистёкшие записи файла пула.
+//
+// 🎯 Нужны, чтобы fallback дополнял набор, а не заменял его: истёкшие креды
+// подписки бесполезны, а живые — терять нельзя.
+func livePoolEntries(path, mode string, now int64) []credCacheEntry {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var f credCacheFile
+	if json.Unmarshal(data, &f) != nil {
+		return nil
+	}
+	if f.Version != credCacheVersion {
+		return nil
+	}
+	fileMode := f.Mode
+	if fileMode == "" {
+		fileMode = credCacheModeAnon
+	}
+	if fileMode != mode {
+		return nil
+	}
+	out := make([]credCacheEntry, 0, len(f.Creds))
+	for _, e := range f.Creds {
+		if expiryUnix(e.Username) > now+60 {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// mergePoolEntries — живые записи сохраняют свои слоты, новые занимают
+// свободные. Дубли по (username, address) отбрасываются: один набор VK Teams
+// не должен лежать дважды.
+func mergePoolEntries(keep, add []credCacheEntry) []credCacheEntry {
+	used := make(map[int]bool, len(keep))
+	seen := make(map[string]bool, len(keep))
+	out := make([]credCacheEntry, 0, len(keep)+len(add))
+	for _, e := range keep {
+		used[e.Slot] = true
+		seen[e.Username+"|"+e.Address] = true
+		out = append(out, e)
+	}
+	next := 0
+	for _, e := range add {
+		key := e.Username + "|" + e.Address
+		if seen[key] {
+			continue
+		}
+		for used[next] {
+			next++
+		}
+		e.Slot = next
+		used[next] = true
+		seen[key] = true
+		out = append(out, e)
+	}
+	return out
+}
+
+// vkTeamsRecentMintWindow — сколько после успешного fallback новую гостевую
+// сессию не открываем: набор уже в файлах пула, а лишний звонок тратит ресурс.
+const vkTeamsRecentMintWindow = 5 * time.Minute
+
+// recentlyMintedVKTeams — набор добыт менее 5 минут назад и ещё жив.
+//
+// 🎯 Автоматика не должна открывать новую сессию на каждый Connect, пока
+// предыдущий набор годен: пул всё равно возьмёт креды из файла.
+func recentlyMintedVKTeams(cachePath string) bool {
+	path := vkTeamsMarkerPath(cachePath)
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m vkTeamsFallbackMark
+	if json.Unmarshal(data, &m) != nil {
+		return false
+	}
+	now := time.Now()
+	if m.Status != "ok" || m.ExpiresAt <= now.Unix() {
+		return false
+	}
+	return now.Unix()-m.At < int64(vkTeamsRecentMintWindow.Seconds())
 }
 
 // annotateVKTeamsMark дописывает в маркер «применено ли» и в каком режиме:

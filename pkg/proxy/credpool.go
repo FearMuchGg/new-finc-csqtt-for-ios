@@ -219,6 +219,14 @@ func (p *CredPool) standardFetch(cfg CredPoolConfig) func(bool, int) (string, *T
 			// 🚨 Логируем и ПОПЫТКУ, и НЕУДАЧУ: без этого в выгрузке не видно,
 			// что fallback вообще пробовали, и отсутствие строки об успехе
 			// читается как «механизм не работает».
+			// 🎯 Кулдаун автоматики: если VK Teams уже дал набор менее 5 минут
+			// назад и он ещё жив, новую гостевую сессию не открываем — пул
+			// возьмёт креды из файла. Иначе каждый Connect с недоступным
+			// минтером создавал бы лишний звонок.
+			if recentlyMintedVKTeams(p.cp.cachePath) {
+				log.Printf("vkteams: fallback пропущен — набор добыт менее 5 минут назад и ещё действует")
+				return "", nil, fmt.Errorf("vkteams: недавний набор ещё действует")
+			}
 			log.Printf("vkteams: fallback: VKLink и OKLinks пусты — пробую гостевую сессию")
 			c, err := fetchVKTeamsCreds(context.Background(), vkTeamsMarkerPath(p.cp.cachePath))
 			if err != nil {

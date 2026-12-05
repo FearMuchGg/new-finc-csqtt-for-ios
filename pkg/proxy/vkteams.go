@@ -1,0 +1,346 @@
+package proxy
+
+// Автономный fallback VK Teams: добыча TURN-кредов без подписки и без VK-ссылки.
+//
+// 🎯 Зачем: в режиме TURNPLUS пул получает готовый набор из creds-pool.json.
+// Когда набор исчерпан (или кончился срок), а новых взять неоткуда — VKLink и
+// OKLinks пусты — пул раньше шёл минтить креды по пустой VK-ссылке, получал
+// 9005 «anonymous calls are disabled» и останавливал туннель. Этот файл даёт
+// третий путь: гостевая сессия VK Teams, из которой приходит готовый
+// join_link и turn_server.
+//
+// 🔒 Инвариант: fallback НЕ вызывается, когда есть VK- или ОК-ссылки, и не
+// подменяет их ошибки. Он только закрывает случай «добывать больше нечем».
+//
+// Источник поведения — android-open/wdtt-go/creds_vkteams_fallback.go
+// (mintPayload): пять шагов, ровно тот же набор параметров.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	vkTeamsMyteamBase  = "https://u.myteam.vmailru.net"
+	vkTeamsOKCDNBase   = "https://calls.okcdn.ru"
+	vkTeamsAPIVersion  = "v149"
+	vkTeamsAppKey      = "CIAPPDKGDIHBABABA"
+	vkTeamsClientType  = "SDK_JS"
+	vkTeamsClientVer   = "1.1"
+	vkTeamsGuestScope  = "calls/probe"
+	vkTeamsTeamCaps    = "094613584C7F11D18222444553540000,0946135C4C7F11D18222444553540000"
+	vkTeamsSessTimeout = "2592000"
+	vkTeamsGuestName   = "Гость"
+	vkTeamsWIMKey      = "ic1zmlWFTdkiTnkL"
+	vkTeamsTimeout     = 25 * time.Second
+)
+
+// vkTeamsHTTP — клиент с собственным таймаутом: вызов идёт из пула, который
+// не должен зависать дольше, чем обычный минт кредов.
+func vkTeamsHTTP() *http.Client {
+	return &http.Client{Timeout: vkTeamsTimeout}
+}
+
+// fetchVKTeamsCreds проходит гостевой вход VK Teams и возвращает один набор
+// TURN-кредов (username/password/адреса), пригодный для пула.
+func fetchVKTeamsCreds(ctx context.Context) (*TURNCreds, error) {
+	client := vkTeamsHTTP()
+	now := time.Now()
+	deviceID := uuid.NewString()
+
+	// 1. Гостевая сессия VK Teams (аккаунт не нужен).
+	guestBody, err := json.Marshal(map[string]any{
+		"reqId": vkTeamsReqID(now),
+		"params": map[string]any{
+			"name":   vkTeamsGuestName,
+			"scopes": []string{vkTeamsGuestScope},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: guest body: %w", err)
+	}
+	guest, err := vkTeamsPostJSON(ctx, client, vkTeamsMyteamBase+"/api/"+vkTeamsAPIVersion+"/rapi/auth/guest", guestBody, nil)
+	if err != nil {
+		return nil, err
+	}
+	token := vkTeamsDigString(guest, "results", "token")
+	sn := vkTeamsDigString(guest, "results", "sn")
+	if token == "" {
+		return nil, fmt.Errorf("vkteams: нет гостевого токена в ответе")
+	}
+
+	// 2. WIM-сессия -> aimsid.
+	form := url.Values{}
+	form.Set("ts", strconv.FormatInt(now.Unix(), 10))
+	form.Set("a", token)
+	form.Set("userSn", sn)
+	form.Set("k", vkTeamsWIMKey)
+	form.Set("view", "online")
+	form.Set("clientName", "webVKTeams")
+	form.Set("language", "ru-RU")
+	form.Set("deviceId", deviceID)
+	form.Set("sessionTimeout", vkTeamsSessTimeout)
+	form.Set("assertCaps", vkTeamsTeamCaps)
+	form.Set("events", "myInfo,presence,webrtcMsg")
+	sess, err := vkTeamsPostForm(ctx, client, vkTeamsMyteamBase+"/api/"+vkTeamsAPIVersion+"/wim/aim/startSession", form, nil)
+	if err != nil {
+		return nil, err
+	}
+	aimsid := vkTeamsDigString(sess, "response", "data", "aimsid")
+	if aimsid == "" {
+		return nil, fmt.Errorf("vkteams: нет aimsid в ответе")
+	}
+
+	// 3. Токен для звонков.
+	callBody, err := json.Marshal(map[string]any{
+		"reqId":  vkTeamsReqID(now),
+		"aimsid": aimsid,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: call body: %w", err)
+	}
+	call, err := vkTeamsPostJSON(ctx, client, vkTeamsMyteamBase+"/api/"+vkTeamsAPIVersion+"/rapi/okcalls/getAuthToken", callBody,
+		map[string]string{"X-Teams-Aimsid": aimsid})
+	if err != nil {
+		return nil, err
+	}
+	callsToken := vkTeamsDigString(call, "results", "token")
+	if callsToken == "" {
+		return nil, fmt.Errorf("vkteams: нет токена звонков в ответе")
+	}
+
+	// 4. Анонимный вход в OK Calls -> session_key.
+	sessionData, err := json.Marshal(map[string]any{
+		"version":        3,
+		"device_id":      deviceID,
+		"client_version": vkTeamsClientVer,
+		"client_type":    vkTeamsClientType,
+		"auth_token":     callsToken,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: session_data: %w", err)
+	}
+	loginForm := url.Values{}
+	loginForm.Set("method", "auth.anonymLogin")
+	loginForm.Set("application_key", vkTeamsAppKey)
+	loginForm.Set("format", "JSON")
+	loginForm.Set("session_data", string(sessionData))
+	login, err := vkTeamsPostForm(ctx, client, vkTeamsOKCDNBase+"/fb.do", loginForm, nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiErr := vkTeamsClassifyOKError(login); apiErr != nil {
+		return nil, apiErr
+	}
+	sessionKey := vkTeamsDigString(login, "session_key")
+	if sessionKey == "" {
+		return nil, fmt.Errorf("vkteams: нет session_key в ответе")
+	}
+
+	// 5. Старт разговора -> join_link + готовые TURN-креды.
+	startForm := url.Values{}
+	startForm.Set("method", "vchat.startConversation")
+	startForm.Set("application_key", vkTeamsAppKey)
+	startForm.Set("format", "JSON")
+	startForm.Set("session_key", sessionKey)
+	startForm.Set("anonymToken", callsToken)
+	startForm.Set("conversationId", uuid.NewString())
+	startForm.Set("isVideo", "true")
+	startForm.Set("protocolVersion", "6")
+	startForm.Set("createJoinLink", "true")
+	conv, err := vkTeamsPostForm(ctx, client, vkTeamsOKCDNBase+"/fb.do", startForm, nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiErr := vkTeamsClassifyOKError(conv); apiErr != nil {
+		return nil, apiErr
+	}
+
+	joinLink, _ := conv["join_link"].(string)
+	// Хэш звонка — id после "join/"; он же нужен пулу как идентификатор.
+	code := parseVKLinkID(joinLink)
+	if code == "" {
+		return nil, fmt.Errorf("vkteams: в ответе нет join_link")
+	}
+	user := vkTeamsDigString(conv, "turn_server", "username")
+	pass := vkTeamsDigString(conv, "turn_server", "credential")
+	urls := vkTeamsStringList(vkTeamsDig(conv, "turn_server", "urls"))
+	if user == "" || pass == "" || len(urls) == 0 {
+		return nil, fmt.Errorf("vkteams: неполный turn_server в ответе")
+	}
+	addrs := vkTeamsTurnAddresses(urls)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("vkteams: адреса TURN пусты после разбора")
+	}
+
+	log.Printf("vkteams: fallback успешен, %d адрес(ов), кред до %s", len(addrs), expiryText(user))
+	return &TURNCreds{
+		Username:  user,
+		Password:  pass,
+		Address:   addrs[0],
+		Addresses: addrs,
+	}, nil
+}
+
+// vkTeamsTurnAddresses приводит адреса из ответа к виду host:port: пул ждёт
+// именно его, а VK Teams отдаёт turn:/turns: с query-параметрами.
+func vkTeamsTurnAddresses(urls []string) []string {
+	out := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		clean := raw
+		if i := strings.IndexByte(clean, '?'); i >= 0 {
+			clean = clean[:i]
+		}
+		clean = strings.TrimPrefix(clean, "turn:")
+		clean = strings.TrimPrefix(clean, "turns:")
+		if clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+// vkTeamsPostJSON — POST с JSON-телом; ошибка содержит HTTP-код, чтобы выше
+// можно было отличить «подписка отозвана» от «сеть недоступна».
+func vkTeamsPostJSON(ctx context.Context, client *http.Client, endpoint string, body []byte, hdr map[string]string) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: запрос: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return vkTeamsDo(client, req)
+}
+
+// vkTeamsPostForm — POST с form-urlencoded.
+func vkTeamsPostForm(ctx context.Context, client *http.Client, endpoint string, form url.Values, hdr map[string]string) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: запрос: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return vkTeamsDo(client, req)
+}
+
+func vkTeamsDo(client *http.Client, req *http.Request) (map[string]any, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: %s: %w", req.URL.Host, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("vkteams: чтение ответа: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("vkteams: %s ответил HTTP %d", req.URL.Host, resp.StatusCode)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("vkteams: разбор ответа: %w", err)
+	}
+	return out, nil
+}
+
+// vkTeamsClassifyOKError превращает error в ответе OK Calls в ошибку с кодом:
+// по нему вызывающий отличает «звонки отключены» от временного сбоя.
+func vkTeamsClassifyOKError(resp map[string]any) error {
+	raw, ok := resp["error"]
+	if !ok || raw == nil {
+		return nil
+	}
+	if m, ok := raw.(map[string]any); ok {
+		code := intOf(m["error_code"])
+		msg, _ := m["error_msg"].(string)
+		if code != 0 || msg != "" {
+			return fmt.Errorf("vkteams: OK error %d: %s", code, msg)
+		}
+	}
+	return fmt.Errorf("vkteams: OK вернул ошибку")
+}
+
+func vkTeamsDig(m map[string]any, path ...string) any {
+	var cur any = m
+	for _, key := range path {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = obj[key]
+	}
+	return cur
+}
+
+func vkTeamsDigString(m map[string]any, path ...string) string {
+	switch v := vkTeamsDig(m, path...).(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	default:
+		return ""
+	}
+}
+
+func vkTeamsStringList(v any) []string {
+	list, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func intOf(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case string:
+		if parsed, err := strconv.Atoi(n); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+// vkTeamsReqID — идентификатор запроса вида "<unix>.<counter>".
+func vkTeamsReqID(now time.Time) string {
+	return fmt.Sprintf("%d.%06d", now.Unix(), now.Nanosecond()/1000)
+}
+
+// expiryText печатает срок из username "<unix_exp>:<key>" для лога; сами
+// креды в лог не попадают.
+func expiryText(username string) string {
+	if i := strings.IndexByte(username, ':'); i > 0 {
+		if exp, err := strconv.ParseInt(username[:i], 10, 64); err == nil {
+			return time.Unix(exp, 0).Format("15:04")
+		}
+	}
+	return "?"
+}

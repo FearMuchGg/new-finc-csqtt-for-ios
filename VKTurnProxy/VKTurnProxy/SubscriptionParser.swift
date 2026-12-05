@@ -153,12 +153,18 @@ enum SubscriptionParser {
                 let hashes = hashesField(profile, ["hashes", "vkHashes"])
                 let listen = intField(profile, ["listenPort", "port"], 9000)
                 let name = string(profile, ["name", "displayName"]) ?? host(from: peer)
-                // 🎯 csqtt-профиль определяется ТОЛЬКО явным флагом `csqtt`.
-                // Поколение (`generation`/`version`) НЕ признак: Android-парсер
-                // таких полей не читает, а обычная версия подписки в этом поле
-                // превратила бы все серверы в csqtt-профили.
+                // 🎯 csqtt-профиль. Признак — ТОЛЬКО явный флаг `csqtt: true`
+                // (или поколение в явном поле csqttGeneration/csqtt_generation).
+                // Поле `version`/`generation` само по себе признаком быть не
+                // может: сервис может положить туда версию подписки, и тогда
+                // все серверы молча стали бы csqtt.
+                //
+                // Почему это нужно: JSON-профиль даёт только peer и password,
+                // без режима. Без этой ветки csqtt-сервер собрался бы как
+                // `wdtt://` → WRAP-A и не подключился бы.
+                let generationText = string(profile, ["csqttGeneration", "csqtt_generation"])
                 let explicitCsqtt = (profile["csqtt"] as? Bool) == true
-                if explicitCsqtt {
+                if explicitCsqtt || generationText != nil {
                     guard let (csqttHost, csqttPort) = splitHostPort(peer) else { return nil }
                     var comps = URLComponents()
                     comps.scheme = "csqtt"
@@ -169,7 +175,6 @@ enum SubscriptionParser {
                         URLQueryItem(name: "peer", value: String(csqttPort)),
                         URLQueryItem(name: "password", value: password),
                     ]
-                    let generationText = string(profile, ["csqttGeneration", "csqtt_generation"])
                     if let g = generationText, CsqttGeneration.isKnown(g) {
                         items.append(URLQueryItem(name: "generation", value: g))
                     }

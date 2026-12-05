@@ -45,7 +45,7 @@ import (
 // proxy.Config.NumConns sizes Proxy's (poolSizeForNumConns); the rest mirror
 // the same-named proxy.Config fields.
 type CredPoolConfig struct {
-	VKLink      string        // VK call invite link or bare link id, as proxy.Config.VKLink
+	VKLink string // VK call invite link or bare link id, as proxy.Config.VKLink
 	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников), когда
 	// транспорт выбран пользователем. Несколько ссылок = несколько независимых
 	// квот аллокаций и живучесть при завершении одного звонка; слоты
@@ -76,11 +76,11 @@ type CredPool struct {
 	// okPool — приглашения ОК, когда транспорт выбран пользователем; nil при
 	// одной ссылке или в VK-режиме (oklinkpool.go). Слоты раскладываются по
 	// ссылкам, мёртвые выбывают на время сессии.
-	okPool   *okLinkPool
-	relayIP  atomic.Value    // string: the host of the last allocation (NoteAllocatedAt)
-	pace     growPace        // set before Grow starts; tests shrink it
-	ctx      context.Context // the pool's own lifetime: the saver, Grow; ended by Close
-	cancel   context.CancelFunc
+	okPool  *okLinkPool
+	relayIP atomic.Value    // string: the host of the last allocation (NoteAllocatedAt)
+	pace    growPace        // set before Grow starts; tests shrink it
+	ctx     context.Context // the pool's own lifetime: the saver, Grow; ended by Close
+	cancel  context.CancelFunc
 }
 
 // CredPoolStats is the pool's state in the shape the app's Stats carries it
@@ -207,6 +207,17 @@ func (p *CredPool) standardFetch(cfg CredPoolConfig) func(bool, int) (string, *T
 			})
 			if err != nil {
 				return "", nil, fmt.Errorf("get VK creds: %w", err)
+			}
+			creds = c
+		} else if p.linkID == "" {
+			// 🎯 TURNPLUS: ни VK-ссылки, ни ОК-ссылок нет — минтить не по чему.
+			// Здесь и только здесь работает автономный VK Teams fallback: он
+			// отдаёт готовый набор из гостевой сессии VK Teams. Если ссылка
+			// есть, fallback не подменяет обычный путь: его ошибки остаются
+			// ошибками VK, а не поводом идти в обход.
+			c, err := fetchVKTeamsCreds(context.Background())
+			if err != nil {
+				return "", nil, fmt.Errorf("vkteams fallback: %w", err)
 			}
 			creds = c
 		} else {

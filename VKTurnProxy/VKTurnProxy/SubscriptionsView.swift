@@ -149,9 +149,7 @@ struct SubscriptionsView: View {
                         if let mark = VKTeamsFallbackMark.load() {
                             // «Получены» показываем только когда маркер ok И срок
                             // ещё не вышел; иначе — точная причина неудачи.
-                            Text(mark.isValid
-                                 ? "Креды: VK Teams · \(mark.addresses?.count ?? 0) relay · до \(mark.untilText)"
-                                 : mark.statusLine)
+                            Text(mark.isValid ? mark.compactLine : mark.statusLine)
                                 .font(.caption2)
                                 .foregroundStyle(mark.isValid ? Color.green
                                                  : (mark.status == "ok" ? Color.orange : Color.red))
@@ -401,7 +399,9 @@ struct SubscriptionsView: View {
         defer { activeAction = nil }
         switch await VKTeamsProbe.run() {
         case .ok(let count):
-            info = "VK Teams: получено \(count) адрес(ов)."
+            info = "VK Teams: получено \(count) адрес(ов), записаны в пул."
+        case .okNotApplied(let count):
+            info = "VK Teams: получено \(count) адрес(ов), но не записано — режим VK-аккаунта."
         case .failed(let reason):
             error = "VK Teams: \(reason)"
         }
@@ -461,8 +461,10 @@ struct SubscriptionsView: View {
 enum VKTeamsProbe {
 
     enum Outcome {
-        /// Успех: число полученных TURN-адресов.
+        /// Успех: число полученных TURN-адресов, набор записан в пул.
         case ok(Int)
+        /// Получено, но в пул не записано (cookie-режим VK-аккаунта).
+        case okNotApplied(Int)
         /// Неудача с человеческой причиной.
         case failed(String)
     }
@@ -476,13 +478,21 @@ enum VKTeamsProbe {
         if n > 0 {
             return .ok(Int(n))
         }
-        // Причину берём из маркера: Go пишет её на ЛЮБОМ неуспехе, поэтому
-        // здесь она точная, а не «что-то пошло не так».
+        if n == 0 {
+            // 0 — Go ответил «креды получены, но в пул не записаны»
+            // (cookie-режим). Причину берём из маркера.
+            if let mark = VKTeamsFallbackMark.load(), mark.status == "ok" {
+                return .okNotApplied(mark.addresses?.count ?? 0)
+            }
+            return .failed("VK Teams не вернул адреса.")
+        }
+        // <0 — ошибка; причину берём из маркера: Go пишет её на ЛЮБОМ неуспехе,
+        // поэтому здесь она точная, а не «что-то пошло не так».
         if let mark = VKTeamsFallbackMark.load(), mark.status != "ok",
            let reason = mark.error, !reason.isEmpty {
             return .failed(reason)
         }
-        return n == 0 ? .failed("VK Teams не вернул адреса.") : .failed("Ошибка запроса к VK Teams.")
+        return .failed("Ошибка запроса к VK Teams.")
     }
 
     /// Асинхронная обёртка: cgo-вызов ходит в сеть (до 25 с на шаг) и не должен

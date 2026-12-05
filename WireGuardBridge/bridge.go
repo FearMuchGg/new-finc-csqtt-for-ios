@@ -1090,9 +1090,14 @@ func wgSetOKCookieAuth(enabled C.int32_t, cookie *C.char) {
 //
 //export wgCheckVKTeams
 func wgCheckVKTeams(cachePath *C.char) C.int32_t {
-	n, err := proxy.CheckVKTeamsFallback(context.Background(), C.GoString(cachePath))
+	n, applied, err := proxy.CheckVKTeamsFallback(context.Background(), C.GoString(cachePath))
 	if err != nil {
 		return -1
+	}
+	// 0 — креды получены, но в пул не записаны (cookie-режим VK-аккаунта).
+	// >0 — записаны, столько адресов.
+	if !applied {
+		return 0
 	}
 	return C.int32_t(n)
 }

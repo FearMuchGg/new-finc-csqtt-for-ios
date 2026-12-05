@@ -264,16 +264,115 @@ func vkTeamsTurnAddresses(urls []string) []string {
 // CheckVKTeamsFallback — ручная проверка канала: один проход гостевой сессии.
 //
 // 🎯 Вызывается кнопкой в приложении: человек хочет убедиться, что VK Teams
-// доступен в текущей сети. Маркер пишется и здесь (успех или причина), поэтому
-// UI после вызова сразу видит точный результат.
+// доступен в текущей сети, И чтобы добытые креды реально пошли в дело.
+// Поэтому после успеха набор записывается в файлы пула (нативный и csqtt) —
+// иначе кнопка лишь показывала бы маркер, а пул о кредах не знал.
 //
-// cachePath — путь к creds-pool.json: маркер кладётся рядом с ним.
-func CheckVKTeamsFallback(ctx context.Context, cachePath string) (int, error) {
+// Возвращает: число адресов, признак «записано в пул», ошибку. В cookie-режиме
+// (VK-аккаунт) запись НЕ делается: пул ждёт cookie-идентичность, а набор
+// VK Teams анонимный, и файл был бы молча отброшен при чтении.
+func CheckVKTeamsFallback(ctx context.Context, cachePath string) (int, bool, error) {
 	creds, err := fetchVKTeamsCreds(ctx, vkTeamsMarkerPath(cachePath))
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return len(creds.Addresses), nil
+	mode := credCacheModeNow()
+	if mode != credCacheModeAnon {
+		annotateVKTeamsMark(vkTeamsMarkerPath(cachePath), false, mode)
+		return len(creds.Addresses), false, nil
+	}
+	if err := writeVKTeamsPool(cachePath, creds, mode); err != nil {
+		annotateVKTeamsMark(vkTeamsMarkerPath(cachePath), false, mode)
+		return len(creds.Addresses), false, err
+	}
+	annotateVKTeamsMark(vkTeamsMarkerPath(cachePath), true, mode)
+	return len(creds.Addresses), true, nil
+}
+
+// writeVKTeamsPool кладёт добытый набор в файлы пула.
+//
+// 🚨 Формат — тот же credCacheFile v2, что пишет сам пул: иначе loadFromDisk
+// отбросит файл по версии. mode обязателен: при несовпадении пул игнорирует
+// содержимое и перезаписывает файл своими слотами.
+//
+// Пишем в ДВА файла: нативный пул и csqtt-пул (у csqtt свой файл), иначе
+// csqtt-сервер кредов не увидит. Атомарно (tmp + rename) и с правами 0600 —
+// как saveToDisk, чтобы убийство процесса не оставило половину файла.
+func writeVKTeamsPool(cachePath string, creds *TURNCreds, mode string) error {
+	if cachePath == "" || creds == nil || len(creds.Addresses) == 0 {
+		return nil
+	}
+	entries := make([]credCacheEntry, 0, len(creds.Addresses))
+	for i, addr := range creds.Addresses {
+		entries = append(entries, credCacheEntry{
+			Slot:      i,
+			Address:   addr,
+			Addresses: creds.Addresses,
+			Username:  creds.Username,
+			Password:  creds.Password,
+		})
+	}
+	file := credCacheFile{
+		Version: credCacheVersion,
+		SavedAt: time.Now().Unix(),
+		Mode:    mode,
+		Creds:   entries,
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return fmt.Errorf("vkteams: сериализация пула: %w", err)
+	}
+	paths := []string{
+		cachePath,
+		filepath.Join(filepath.Dir(cachePath), "creds-pool-csqtt.json"),
+	}
+	var firstErr error
+	for _, path := range paths {
+		tmp := path + ".tmp"
+		_ = os.Remove(tmp)
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("vkteams: запись %s: %w", path, err)
+			}
+			continue
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			_ = os.Remove(tmp)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("vkteams: переименование %s: %w", path, err)
+			}
+		}
+	}
+	return firstErr
+}
+
+// annotateVKTeamsMark дописывает в маркер «применено ли» и в каком режиме:
+// UI показывает это дословно, чтобы «получены» не путалось с «действуют».
+func annotateVKTeamsMark(markerPath string, applied bool, mode string) {
+	if markerPath == "" {
+		return
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return
+	}
+	var mark vkTeamsFallbackMark
+	if err := json.Unmarshal(data, &mark); err != nil {
+		return
+	}
+	mark.Applied = &applied
+	mark.Mode = mode
+	out, err := json.Marshal(mark)
+	if err != nil {
+		return
+	}
+	tmp := markerPath + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, markerPath); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // vkTeamsPostJSON — POST с JSON-телом; ошибка содержит HTTP-код, чтобы выше
@@ -402,6 +501,10 @@ type vkTeamsFallbackMark struct {
 	Addresses []string `json:"addresses,omitempty"`  // нормализованные host:port, только ok
 	Tool      string   `json:"tool"`                 // "vk-teams"
 	Error     string   `json:"error,omitempty"`      // причина, только fail
+	// Applied — попали ли креды в файл пула (иначе они только «получены»).
+	Applied *bool `json:"applied,omitempty"`
+	// Mode — режим кэша, в котором писали: "anon" | "cookie".
+	Mode string `json:"mode,omitempty"`
 }
 
 // writeVKTeamsOutcome пишет маркер на любом исходе. Ошибка записи не влияет на

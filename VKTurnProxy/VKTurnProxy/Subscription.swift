@@ -467,6 +467,10 @@ struct VKTeamsFallbackMark: Codable {
     var addresses: [String]?
     var tool: String?
     var error: String?
+    /// Попали ли креды в файл пула (иначе они только «получены»).
+    var applied: Bool?
+    /// Режим кэша, в котором писали: "anon" | "cookie".
+    var mode: String?
 
     static var fileURL: URL? {
         AppGroup.containerURL?.appendingPathComponent("vkteams-fallback.json")
@@ -512,7 +516,21 @@ struct VKTeamsFallbackMark: Codable {
         if !isValid {
             return "VK Teams: креды получены в \(when), но истекли в \(until) — нужен новый запрос"
         }
-        return "VK Teams: креды получены в \(when) · \(relays) relay · до \(until)"
+        return "VK Teams: креды получены в \(when) · \(relays) relay · до \(until) · \(appliedText)"
+    }
+
+    /// Признак, попали ли креды в пул. «Получены» ≠ «действуют», и это
+    /// различие должно быть видно в UI.
+    private var appliedText: String {
+        if applied == true { return "применены" }
+        if mode == "cookie" { return "не применены (режим VK-аккаунта)" }
+        return "не применены"
+    }
+
+    /// Короткая строка для карточки: без времени попытки, зато с признаком.
+    var compactLine: String {
+        let relays = addresses?.count ?? 0
+        return "Креды: VK Teams · \(relays) relay · до \(until) · \(appliedText)"
     }
 }
 

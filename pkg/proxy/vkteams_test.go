@@ -1,6 +1,10 @@
 package proxy
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -67,6 +71,51 @@ func TestVKTeamsReqIDAndExpiry(t *testing.T) {
 	}
 	if got := expiryText("no-colon"); got != "?" {
 		t.Fatalf("битый username = %q, ожидалось ?", got)
+	}
+}
+
+// TestVKTeamsPoolWrite: добытый набор должен лечь в ОБА файла пула в формате,
+// который читает loadFromDisk (version 2, mode anon, слоты с адресами), и с
+// правами 0600, как пишет сам пул.
+func TestVKTeamsPoolWrite(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "creds-pool.json")
+	creds := &TURNCreds{
+		Username:  "1796383206:key",
+		Password:  "secret",
+		Address:   "1.2.3.4:3478",
+		Addresses: []string{"1.2.3.4:3478", "5.6.7.8:5349"},
+	}
+	if err := writeVKTeamsPool(cachePath, creds, credCacheModeAnon); err != nil {
+		t.Fatalf("writeVKTeamsPool: %v", err)
+	}
+	for _, name := range []string{"creds-pool.json", "creds-pool-csqtt.json"} {
+		path := filepath.Join(dir, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s не создан: %v", name, err)
+		}
+		var f credCacheFile
+		if err := json.Unmarshal(data, &f); err != nil {
+			t.Fatalf("%s не разбирается: %v", name, err)
+		}
+		if f.Version != credCacheVersion || f.Mode != credCacheModeAnon {
+			t.Fatalf("%s: version=%d mode=%q", name, f.Version, f.Mode)
+		}
+		if len(f.Creds) != 2 || f.Creds[0].Username != creds.Username || f.Creds[1].Address != "5.6.7.8:5349" {
+			t.Fatalf("%s: неверные записи: %+v", name, f.Creds)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Права файла — POSIX-понятие: Windows их не хранит и отдаёт 0666,
+		// поэтому проверяем только там, где они действительно работают.
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("%s: права %o, ожидались 600", name, perm)
+			}
+		}
 	}
 }
 

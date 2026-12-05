@@ -617,7 +617,7 @@ enum BackupManager {
         let settings = ConnectionSettings(
             privateKey: nil, peerPublicKey: nil, presharedKey: nil,
             tunnelAddress: nil, allowedIPs: nil,
-            vkLink: firstHash.isEmpty ? nil : vkCallJoinBase + firstHash,
+            vkLink: firstHash.isEmpty ? "" : vkCallJoinBase + firstHash,
             peerAddress: "\(ip):\(dtlsPort)",
             useDTLS: nil, useWrap: nil, wrapKeyHex: nil,
             useSrtp: nil, useUDP: nil,

@@ -24,6 +24,16 @@ struct SubscriptionsView: View {
     /// Итог «Обновить подписку»: что сделано и до какого времени креды.
     @State private var info: String?
 
+    /// Какая операция TURNPLUS выполняется прямо сейчас.
+    ///
+    /// 🚨 Раньше все три подписи зависели от одного `busy`, поэтому нажатие
+    /// любой кнопки переключало сразу три: «Requesting…», «Updating…» и
+    /// «Refreshing…» появлялись одновременно. Теперь подпись меняется только
+    /// у активной кнопки, а блокируются по-прежнему все — иначе можно
+    /// запустить две операции над одной подпиской.
+    private enum TPAction { case creds, subscription, servers }
+    @State private var activeAction: TPAction?
+
     /// The offered values. Dense at the low end (where a phone actually lives)
     /// and stopping at TunnelConfig.anonConnCap, so no menu entry can promise a
     /// number the tunnel will refuse.
@@ -67,10 +77,10 @@ struct SubscriptionsView: View {
                         Button {
                             Task { await requestTurnplusCreds(sub) }
                         } label: {
-                            Label(busy ? "Requesting…" : "Request credentials",
+                            Label(activeAction == .creds ? "Requesting…" : "Request credentials",
                                   systemImage: "key.horizontal")
                         }
-                        .disabled(busy)
+                        .disabled(busy || activeAction != nil)
 
                         // «Обновить подписку» — не то же самое, что «запросить
                         // креды»: список серверов обновляется всегда, а креды
@@ -79,10 +89,10 @@ struct SubscriptionsView: View {
                         Button {
                             Task { await refreshTurnplus(sub) }
                         } label: {
-                            Label(busy ? "Updating…" : "Update subscription",
+                            Label(activeAction == .subscription ? "Updating…" : "Update subscription",
                                   systemImage: "arrow.triangle.2.circlepath")
                         }
-                        .disabled(busy)
+                        .disabled(busy || activeAction != nil)
 
                         // 🎯 Только список серверов: один GET подписки, без
                         // обращения к сервису кредов. Нужно, когда на панели
@@ -91,12 +101,12 @@ struct SubscriptionsView: View {
                         // сделал бы то же самое, но с проверкой кредов, а
                         // «Request credentials» потратил бы запрос зря.
                         Button {
-                            Task { await store.refresh(sub.id) }
+                            Task { await refreshServersOnly(sub) }
                         } label: {
-                            Label(busy ? "Refreshing…" : "Refresh servers only",
+                            Label(activeAction == .servers ? "Refreshing…" : "Refresh servers only",
                                   systemImage: "arrow.clockwise")
                         }
-                        .disabled(busy)
+                        .disabled(busy || activeAction != nil)
 
                         if let cache = TurnplusCredsCache.load(),
                            cache.subscriptionID == sub.id,
@@ -312,9 +322,9 @@ struct SubscriptionsView: View {
     /// «не подключено», — значит обещать функцию, которой нет.
     @MainActor
     private func requestTurnplusCreds(_ sub: Subscription) async {
-        busy = true
+        activeAction = .creds
         error = nil
-        defer { busy = false }
+        defer { activeAction = nil }
 
         do {
             let cache = try await TurnplusCredsService.fetchDirect(subscription: sub)
@@ -322,6 +332,23 @@ struct SubscriptionsView: View {
             info = "Получено \(cache.creds.count) кредов."
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    /// «Обновить только список серверов»: один GET подписки, без сервиса кредов.
+    ///
+    /// 🎯 Отдельное состояние и отдельная ошибка: раньше вызов шёл напрямую в
+    /// `store.refresh`, поэтому кнопка не показывала, что работает, а ошибка
+    /// обновления терялась (она писалась в подписку, но не в UI).
+    @MainActor
+    private func refreshServersOnly(_ sub: Subscription) async {
+        activeAction = .servers
+        error = nil
+        info = nil
+        defer { activeAction = nil }
+        await store.refresh(sub.id)
+        if let failure = sub.lastError {
+            error = failure
         }
     }
 
@@ -334,10 +361,10 @@ struct SubscriptionsView: View {
     /// «Обновить подписку»: серверы — всегда, креды — по состоянию.
     @MainActor
     private func refreshTurnplus(_ sub: Subscription) async {
-        busy = true
+        activeAction = .subscription
         error = nil
         info = nil
-        defer { busy = false }
+        defer { activeAction = nil }
         // Результат несёт признак «креды не получены»: тогда это ошибка, а не
         // нейтральная подсказка — иначе человек читает «серверы обновлены» и
         // не замечает, что кредов нет.

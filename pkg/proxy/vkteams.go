@@ -22,6 +22,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -45,12 +46,54 @@ const (
 	vkTeamsGuestName   = "Гость"
 	vkTeamsWIMKey      = "ic1zmlWFTdkiTnkL"
 	vkTeamsTimeout     = 25 * time.Second
+	// 🚨 UA и TLS-отпечаток должны быть парой. Android-клиент ходит через
+	// BrowserTLS (bogdanfinn/tls-client, профиль Chrome) с Chrome-UA — иначе
+	// DPI в сетях с фильтрацией видит «не-браузерный» ClientHello и рвёт
+	// соединение (`read: connection reset by peer`) на первом же POST.
+	vkTeamsUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-// vkTeamsHTTP — клиент с собственным таймаутом: вызов идёт из пула, который
-// не должен зависать дольше, чем обычный минт кредов.
+// vkTeamsHTTP — клиент с таймаутом, БРАУЗЕРНЫМ TLS и cookie jar.
+//
+// 🎯 Перенос из Android (`creds_vkteams_fallback.go`, `BrowserTLS: true`):
+//   - транспорт — uTLS с Chrome-отпечатком. Обычный Go-TLS получает
+//     `connection reset by peer` от DPI на первом POST к u.myteam.vmailru.net;
+//   - cookie jar обязателен: сессия VK Teams держится на cookie между шагами
+//     (guest → startSession → getAuthToken → …), без него второй шаг идёт
+//     «с чистого листа» и падает.
 func vkTeamsHTTP() *http.Client {
-	return &http.Client{Timeout: vkTeamsTimeout}
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{
+		Timeout:   vkTeamsTimeout,
+		Transport: newChromeTransport(),
+		Jar:       jar,
+	}
+}
+
+// vkTeamsSetHeaders — набор заголовков из Android `vkTeamsBrowserHeaders`:
+// без Origin/Referer/Sec-Fetch запрос выглядит не как браузерный, даже при
+// верном TLS-отпечатке, и легко отличается фильтром.
+//
+// Accept-Encoding не ставим вручную: Go сам добавит gzip и распакует ответ.
+func vkTeamsSetHeaders(req *http.Request, contentType string, extra map[string]string) {
+	req.Header.Set("User-Agent", vkTeamsUserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("Origin", "https://myteam.mail.ru")
+	req.Header.Set("Referer", "https://myteam.mail.ru/")
+	req.Header.Set("sec-ch-ua", `"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"`)
+	req.Header.Set("sec-ch-ua-mobile", "?0")
+	req.Header.Set("sec-ch-ua-platform", `"Linux"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
 }
 
 // fetchVKTeamsCreds проходит гостевой вход VK Teams и возвращает один набор
@@ -240,12 +283,7 @@ func vkTeamsPostJSON(ctx context.Context, client *http.Client, endpoint string, 
 	if err != nil {
 		return nil, fmt.Errorf("vkteams: запрос: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
+	vkTeamsSetHeaders(req, "application/json", hdr)
 	return vkTeamsDo(client, req)
 }
 
@@ -255,12 +293,7 @@ func vkTeamsPostForm(ctx context.Context, client *http.Client, endpoint string, 
 	if err != nil {
 		return nil, fmt.Errorf("vkteams: запрос: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
+	vkTeamsSetHeaders(req, "application/x-www-form-urlencoded", hdr)
 	return vkTeamsDo(client, req)
 }
 

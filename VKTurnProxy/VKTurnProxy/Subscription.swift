@@ -324,6 +324,10 @@ enum TurnplusCredsService {
         case noCredsURL
         case http(Int)
         case badBody
+        /// Автономный fallback VK Teams не удался: минтер недоступен, а гостевая
+        /// сессия вернула ошибку. Это отдельный случай, чтобы UI не смешивал
+        /// «подписка отозвана» и «канал VK Teams не работает».
+        case fallback(String)
 
         var errorDescription: String? {
             switch self {
@@ -331,8 +335,31 @@ enum TurnplusCredsService {
             case .noCredsURL: return "В подписке нет адреса сервиса кредов."
             case .http(let code): return "Сервис кредов ответил HTTP \(code)."
             case .badBody: return "Ответ сервиса кредов не разбирается."
+            case .fallback(let reason): return "Сервис кредов недоступен, VK Teams тоже: \(reason)"
             }
         }
+    }
+
+    /// Разрешён ли автономный fallback VK Teams для этой ошибки минтера.
+    ///
+    /// 🎯 Инварианты из android-open (`isAutonomousFallbackAllowed`):
+    ///  401/403/404/400 — подписка отозвана или неверна, fallback не поможет
+    ///  и только создаст лишний звонок;
+    ///  `no URL` / `bad URL` / `bad payload` — проблема в подписке, не в сети;
+    ///  всё сетевое (TLS, таймаут, обрыв, 5xx, 429) — разрешено.
+    static func allowsVKTeamsFallback(_ error: Error) -> Bool {
+        if let failure = error as? Failure {
+            switch failure {
+            case .noToken, .noCredsURL, .badBody:
+                return false
+            case .http(let code):
+                return !(code == 400 || code == 401 || code == 403 || code == 404)
+            case .fallback:
+                return false
+            }
+        }
+        // URLError и прочие сетевые сбои — разрешены.
+        return true
     }
 
     /// Прямой запрос к `credsUrl` с токеном из Keychain.
@@ -439,7 +466,18 @@ enum TurnplusCredsService {
             return cache
         } catch {
             lastFailureStamp = Date()
-            throw error
+            // 🎯 Паритет с Android: минтер недоступен (не 401/403/404/400) —
+            // пробуем автономный VK Teams. Go пишет набор сразу в оба файла
+            // пула, поэтому пулу креды доступны; кэш подписки не трогаем, он
+            // остаётся прежним. Возвращаем nil: «свежего набора подписки нет».
+            guard allowsVKTeamsFallback(error) else { throw error }
+            SharedLogger.shared.log("[AppDebug] TURNPLUS: минтер недоступен (\(error.localizedDescription)) — пробую VK Teams")
+            switch await VKTeamsProbe.run() {
+            case .ok, .okNotApplied:
+                return nil
+            case .failed(let reason):
+                throw Failure.fallback(reason)
+            }
         }
     }
 
@@ -580,5 +618,61 @@ enum TurnplusTokenStore {
         ]
         if let group = accessGroup { q[kSecAttrAccessGroup as String] = group }
         return q
+    }
+}
+
+/// Автономная добыча кредов через VK Teams — одна точка на все сценарии.
+///
+/// 🎯 Где вызывается:
+///  * автоматически из `TurnplusCredsService.refresh`, когда минтер недоступен
+///    по сетевой причине (паритет с Android: `refreshAutonomousFallbackCreds`);
+///  * вручную из карточки подписки (кнопка с двойным подтверждением).
+///
+/// 🚨 Перенесено из UI-файла, чтобы модель не зависела от представления.
+enum VKTeamsProbe {
+
+    enum Outcome {
+        /// Успех: число полученных TURN-адресов, набор записан в пул.
+        case ok(Int)
+        /// Получено, но в пул не записано (cookie-режим VK-аккаунта).
+        case okNotApplied(Int)
+        /// Неудача с человеческой причиной.
+        case failed(String)
+    }
+
+    /// Синхронный вызов cgo; запускать только с фонового потока.
+    private static func runSync() -> Outcome {
+        guard let path = CredCache.cacheURL?.path else {
+            return .failed("Нет пути к пулу кредов (App Group недоступен).")
+        }
+        let n = path.withCString { wgCheckVKTeams($0) }
+        if n > 0 {
+            return .ok(Int(n))
+        }
+        if n == 0 {
+            // 0 — Go ответил «креды получены, но в пул не записаны»
+            // (cookie-режим). Причину берём из маркера.
+            if let mark = VKTeamsFallbackMark.load(), mark.status == "ok" {
+                return .okNotApplied(mark.addresses?.count ?? 0)
+            }
+            return .failed("VK Teams не вернул адреса.")
+        }
+        // <0 — ошибка; причину берём из маркера: Go пишет её на ЛЮБОМ неуспехе,
+        // поэтому здесь она точная, а не «что-то пошло не так».
+        if let mark = VKTeamsFallbackMark.load(), mark.status != "ok",
+           let reason = mark.error, !reason.isEmpty {
+            return .failed(reason)
+        }
+        return .failed("Ошибка запроса к VK Teams.")
+    }
+
+    /// Асинхронная обёртка: cgo-вызов ходит в сеть (до 25 с на шаг) и не должен
+    /// блокировать главный поток.
+    static func run() async -> Outcome {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: runSync())
+            }
+        }
     }
 }

@@ -673,29 +673,37 @@ class TunnelManager: ObservableObject {
                         }
                     }
                 }
-                guard let cache = TurnplusCredsCache.load(), cache.isUsable else {
+                let cache = TurnplusCredsCache.load()
+                if let cache, cache.isUsable {
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: креды из кэша подписки — \(cache.creds.count) шт., source=\(cache.source)")
+                    // 🎯 Один кред покрывает ~10 одновременных аллокаций. Если
+                    // соединений запрошено больше, чем даёт набор, пулу не хватит
+                    // слотов и он попытается минтить — а в этом режиме минтить
+                    // нечем (VK-ссылки нет). Предупреждаем, пока это видно.
+                    if cache.creds.count * 10 < config.numConnections {
+                        SharedLogger.shared.log("[AppDebug] TURNPLUS: соединений \(config.numConnections), а кредов \(cache.creds.count) — слотов может не хватить; уменьшите Connections или обновите подписку")
+                    }
+                    // Seed для слота 0 из того же набора. Пул и так прочитает
+                    // creds-pool.json, но с готовым seed первое соединение
+                    // поднимается сразу, без холодного чтения файла. Порядок ключей
+                    // словаря нестабилен — сортируем, как и при записи пула.
+                    if let key = cache.creds.keys.sorted().first,
+                       let cred = cache.creds[key] {
+                        let addrs = cred.addresses
+                        if let addr = addrs.first {
+                            seededTURN = (addr, cred.u, cred.p)
+                            seedAddresses = addrs
+                        }
+                    }
+                } else if let mark = VKTeamsFallbackMark.load(), mark.isValid, mark.applied == true {
+                    // 🎯 Кэш подписки пуст или просрочен, но автономный fallback
+                    // уже записал набор в оба файла пула (VK Teams, applied=true).
+                    // Seed не нужен — пул прочитает файл сам; отказывать в
+                    // подключении при живом наборе было бы неверно.
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: кэш подписки не годен — работаю на кредах VK Teams из пула (\(mark.addresses?.count ?? 0) адрес(ов))")
+                } else {
                     errorMessage = "Креды TURNPLUS недействительны. Обновите подписку: Настройки → Subscriptions → TURNPLUS."
                     return
-                }
-                SharedLogger.shared.log("[AppDebug] TURNPLUS: креды из кэша подписки — \(cache.creds.count) шт., source=\(cache.source)")
-                // 🎯 Один кред покрывает ~10 одновременных аллокаций. Если
-                // соединений запрошено больше, чем даёт набор, пулу не хватит
-                // слотов и он попытается минтить — а в этом режиме минтить
-                // нечем (VK-ссылки нет). Предупреждаем, пока это видно.
-                if cache.creds.count * 10 < config.numConnections {
-                    SharedLogger.shared.log("[AppDebug] TURNPLUS: соединений \(config.numConnections), а кредов \(cache.creds.count) — слотов может не хватить; уменьшите Connections или обновите подписку")
-                }
-                // Seed для слота 0 из того же набора. Пул и так прочитает
-                // creds-pool.json, но с готовым seed первое соединение
-                // поднимается сразу, без холодного чтения файла. Порядок ключей
-                // словаря нестабилен — сортируем, как и при записи пула.
-                if let key = cache.creds.keys.sorted().first,
-                   let cred = cache.creds[key] {
-                    let addrs = cred.addresses
-                    if let addr = addrs.first {
-                        seededTURN = (addr, cred.u, cred.p)
-                        seedAddresses = addrs
-                    }
                 }
             } else if config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────

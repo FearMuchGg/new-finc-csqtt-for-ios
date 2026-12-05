@@ -378,9 +378,19 @@ struct SubscriptionsView: View {
         defer { activeAction = nil }
 
         do {
-            let cache = try await TurnplusCredsService.fetchDirect(subscription: sub)
-            TurnplusCredsService.apply(cache)
-            info = "Получено \(cache.creds.count) кредов."
+            // forceCreds: true — нажатие кнопки означает «дай новые сейчас».
+            // Внутри: минтер, а при сетевой ошибке — автономный VK Teams
+            // (Go пишет набор в оба файла пула сам). Так ручная кнопка и
+            // автоматика ходят одним путём.
+            if let cache = try await TurnplusCredsService.refresh(subscription: sub, forceCreds: true) {
+                info = "Получено \(cache.creds.count) кредов."
+            } else if let mark = VKTeamsFallbackMark.load(), mark.status == "ok" {
+                info = mark.isValid
+                    ? "VK Teams: получено \(mark.addresses?.count ?? 0), записано в пул."
+                    : "VK Teams: получено, но срок истёк — повторите запрос."
+            } else {
+                info = "Сервис кредов недоступен, VK Teams тоже не ответил."
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -449,59 +459,5 @@ struct SubscriptionsView: View {
     }
 }
 
-/// Ручная проверка канала VK Teams из карточки подписки.
-///
-/// 🎯 Зачем: в белых списках домен сервиса подписки может быть недоступен, а
-/// VK Teams — работать. Кнопка даёт проверить это одним действием и увидеть
-/// точный результат, а не искать строки в логах.
-///
-/// 🚨 Запрос уходит в чужую сеть (гостевая сессия VK Teams) и создаёт новый
-/// набор кредов, поэтому в UI он за двумя подтверждениями. Автоматических
-/// вызовов здесь нет.
-enum VKTeamsProbe {
-
-    enum Outcome {
-        /// Успех: число полученных TURN-адресов, набор записан в пул.
-        case ok(Int)
-        /// Получено, но в пул не записано (cookie-режим VK-аккаунта).
-        case okNotApplied(Int)
-        /// Неудача с человеческой причиной.
-        case failed(String)
-    }
-
-    /// Синхронный вызов cgo; запускать только с фонового потока.
-    private static func runSync() -> Outcome {
-        guard let path = CredCache.cacheURL?.path else {
-            return .failed("Нет пути к пулу кредов (App Group недоступен).")
-        }
-        let n = path.withCString { wgCheckVKTeams($0) }
-        if n > 0 {
-            return .ok(Int(n))
-        }
-        if n == 0 {
-            // 0 — Go ответил «креды получены, но в пул не записаны»
-            // (cookie-режим). Причину берём из маркера.
-            if let mark = VKTeamsFallbackMark.load(), mark.status == "ok" {
-                return .okNotApplied(mark.addresses?.count ?? 0)
-            }
-            return .failed("VK Teams не вернул адреса.")
-        }
-        // <0 — ошибка; причину берём из маркера: Go пишет её на ЛЮБОМ неуспехе,
-        // поэтому здесь она точная, а не «что-то пошло не так».
-        if let mark = VKTeamsFallbackMark.load(), mark.status != "ok",
-           let reason = mark.error, !reason.isEmpty {
-            return .failed(reason)
-        }
-        return .failed("Ошибка запроса к VK Teams.")
-    }
-
-    /// Асинхронная обёртка: cgo-вызов ходит в сеть (до 25 с на шаг) и не должен
-    /// блокировать главный поток.
-    static func run() async -> Outcome {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: runSync())
-            }
-        }
-    }
-}
+/// Ручная проверка канала VK Teams перенесена в Subscription.swift: её же
+/// использует автономный fallback внутри TurnplusCredsService.refresh.

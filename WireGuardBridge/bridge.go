@@ -1078,6 +1078,25 @@ func wgSetOKCookieAuth(enabled C.int32_t, cookie *C.char) {
 	proxy.SetOKCookieAuth(enabled != 0, C.GoString(cookie))
 }
 
+// wgCheckVKTeams — ручная проверка канала VK Teams из приложения.
+//
+// 🎯 Возвращает число добытых TURN-адресов (0 — не вышло, -1 — ошибка) и
+// ВСЕГДА пишет маркер рядом с creds-pool.json. Поэтому после вызова UI видит
+// точный результат: «получены, N relay, до HH:mm» либо «не получены, причина»,
+// а не догадывается по логам.
+//
+// 🚨 Вызывается только по явному действию пользователя (кнопка с двойным
+// подтверждением): каждый проход создаёт новую гостевую сессию VK Teams.
+//
+//export wgCheckVKTeams
+func wgCheckVKTeams(cachePath *C.char) C.int32_t {
+	n, err := proxy.CheckVKTeamsFallback(context.Background(), C.GoString(cachePath))
+	if err != nil {
+		return -1
+	}
+	return C.int32_t(n)
+}
+
 // Sets the force-legacy-captcha diagnostic flag for THIS process. Call it in the
 // main app before wgProbeVKCreds; the extension gets the same value through
 // ProxyConfig.ForceLegacyCaptcha and needs no separate call.

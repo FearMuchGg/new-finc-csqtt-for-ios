@@ -31,8 +31,13 @@ struct SubscriptionsView: View {
     /// «Refreshing…» появлялись одновременно. Теперь подпись меняется только
     /// у активной кнопки, а блокируются по-прежнему все — иначе можно
     /// запустить две операции над одной подпиской.
-    private enum TPAction { case creds, subscription, servers }
+    private enum TPAction { case creds, subscription, servers, vkTeams }
     @State private var activeAction: TPAction?
+
+    /// Двойное подтверждение ручного запроса в VK Teams: первый — что это
+    /// осознанное действие, второй — что запрос уходит прямо сейчас.
+    @State private var confirmVKTeams = false
+    @State private var confirmVKTeamsFinal = false
 
     /// The offered values. Dense at the low end (where a phone actually lives)
     /// and stopping at TunnelConfig.anonConnCap, so no menu entry can promise a
@@ -108,22 +113,58 @@ struct SubscriptionsView: View {
                         }
                         .disabled(busy || activeAction != nil)
 
+                        // 🎯 Ручная проверка канала VK Teams. Нужна, когда домен
+                        // подписки в этой сети недоступен (TLS), а креды можно
+                        // добыть гостевым входом. Двойное подтверждение: запрос
+                        // создаёт новую сессию и заменяет набор кредов.
+                        Button {
+                            confirmVKTeams = true
+                        } label: {
+                            Label(activeAction == .vkTeams ? "Проверяю…" : "Получить через VK Teams",
+                                  systemImage: "person.badge.key")
+                        }
+                        .disabled(busy || activeAction != nil)
+                        .confirmationDialog("Проверить канал VK Teams?",
+                                            isPresented: $confirmVKTeams,
+                                            titleVisibility: .visible) {
+                            Button("Продолжить") { confirmVKTeamsFinal = true }
+                            Button("Отмена", role: .cancel) {}
+                        } message: {
+                            Text("Будет создана гостевая сессия VK Teams и получен новый набор TURN-кредов. Текущий набор будет заменён.")
+                        }
+                        .alert("Подтвердите ещё раз", isPresented: $confirmVKTeamsFinal) {
+                            Button("Получить креды", role: .destructive) {
+                                Task { await runVKTeamsProbe() }
+                            }
+                            Button("Отмена", role: .cancel) {}
+                        } message: {
+                            Text("Запрос уйдёт в VK Teams сразу после этого нажатия.")
+                        }
+
                         // 🎯 Точное состояние источника кредов VK Teams:
                         // «получены в HH:mm · N relay · до HH:mm» либо
                         // «не получены в HH:mm — причина». Строка появляется,
                         // только если маркер реально записан пулом (значит
                         // fallback действительно отработал), а не «вроде был».
                         if let mark = VKTeamsFallbackMark.load() {
-                            Text(mark.statusLine)
+                            // «Получены» показываем только когда маркер ok И срок
+                            // ещё не вышел; иначе — точная причина неудачи.
+                            Text(mark.isValid
+                                 ? "Креды: VK Teams · \(mark.addresses?.count ?? 0) relay · до \(mark.untilText)"
+                                 : mark.statusLine)
                                 .font(.caption2)
                                 .foregroundStyle(mark.isValid ? Color.green
                                                  : (mark.status == "ok" ? Color.orange : Color.red))
+                        } else {
+                            Text("VK Teams ещё не использовался")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
 
                         if let cache = TurnplusCredsCache.load(),
                            cache.subscriptionID == sub.id,
                            let exp = cache.earliestExpiry {
-                            Text("Valid until \(Self.hhmm(exp)) · \(cache.creds.count) relays · \(cache.source)")
+                            Text("Креды: подписка · \(cache.creds.count) relay · до \(Self.hhmm(exp))")
                                 .font(.caption2)
                                 // Оранжевый — когда креды уже ПОРА обновлять
                                 // (остаток < 30 мин), а не только когда они
@@ -347,6 +388,25 @@ struct SubscriptionsView: View {
         }
     }
 
+    /// Ручная проверка VK Teams после двух подтверждений.
+    ///
+    /// 🎯 Результат берём из маркера, который пишет Go на любом исходе, поэтому
+    /// в карточке сразу появляется точное состояние: получены (N relay, до
+    /// HH:mm) или не получены с причиной.
+    @MainActor
+    private func runVKTeamsProbe() async {
+        activeAction = .vkTeams
+        error = nil
+        info = nil
+        defer { activeAction = nil }
+        switch await VKTeamsProbe.run() {
+        case .ok(let count):
+            info = "VK Teams: получено \(count) адрес(ов)."
+        case .failed(let reason):
+            error = "VK Teams: \(reason)"
+        }
+    }
+
     /// «Обновить только список серверов»: один GET подписки, без сервиса кредов.
     ///
     /// 🎯 Отдельное состояние и отдельная ошибка: раньше вызов шёл напрямую в
@@ -385,6 +445,53 @@ struct SubscriptionsView: View {
             error = report.text
         } else {
             info = report.text
+        }
+    }
+}
+
+/// Ручная проверка канала VK Teams из карточки подписки.
+///
+/// 🎯 Зачем: в белых списках домен сервиса подписки может быть недоступен, а
+/// VK Teams — работать. Кнопка даёт проверить это одним действием и увидеть
+/// точный результат, а не искать строки в логах.
+///
+/// 🚨 Запрос уходит в чужую сеть (гостевая сессия VK Teams) и создаёт новый
+/// набор кредов, поэтому в UI он за двумя подтверждениями. Автоматических
+/// вызовов здесь нет.
+enum VKTeamsProbe {
+
+    enum Outcome {
+        /// Успех: число полученных TURN-адресов.
+        case ok(Int)
+        /// Неудача с человеческой причиной.
+        case failed(String)
+    }
+
+    /// Синхронный вызов cgo; запускать только с фонового потока.
+    private static func runSync() -> Outcome {
+        guard let path = CredCache.cacheURL?.path else {
+            return .failed("Нет пути к пулу кредов (App Group недоступен).")
+        }
+        let n = path.withCString { wgCheckVKTeams($0) }
+        if n > 0 {
+            return .ok(Int(n))
+        }
+        // Причину берём из маркера: Go пишет её на ЛЮБОМ неуспехе, поэтому
+        // здесь она точная, а не «что-то пошло не так».
+        if let mark = VKTeamsFallbackMark.load(), mark.status != "ok",
+           let reason = mark.error, !reason.isEmpty {
+            return .failed(reason)
+        }
+        return n == 0 ? .failed("VK Teams не вернул адреса.") : .failed("Ошибка запроса к VK Teams.")
+    }
+
+    /// Асинхронная обёртка: cgo-вызов ходит в сеть (до 25 с на шаг) и не должен
+    /// блокировать главный поток.
+    static func run() async -> Outcome {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: runSync())
+            }
         }
     }
 }

@@ -156,6 +156,16 @@ void wgSetVKCookieAuth(int32_t enabled, const char *cookie, const char *links_js
 // расширения: в providerConfiguration оно не передаётся.
 void wgSetOKCookieAuth(int32_t enabled, const char *cookie);
 
+/// Ручная проверка канала VK Teams (кнопка в карточке подписки).
+///
+/// Возвращает число добытых TURN-адресов: >0 — успех, 0 — не вышло,
+/// -1 — ошибка. ВСЕГДА пишет `vkteams-fallback.json` рядом с `creds-pool.json`
+/// (тот же App Group), поэтому приложение показывает точное состояние канала,
+/// а не догадывается по логам.
+///
+/// @param cachePath path of creds-pool.json in the shared App Group
+int32_t wgCheckVKTeams(const char *cachePath);
+
 /// Set the force-legacy-captcha diagnostic flag (Settings › Advanced ›
 /// Diagnostics) for THIS process. Call BEFORE wgProbeVKCreds in the main app.
 /// The extension does not need it — it gets the same value through

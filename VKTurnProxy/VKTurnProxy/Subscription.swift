@@ -499,6 +499,9 @@ struct VKTeamsFallbackMark: Codable {
         return expires_at > Int64(Date().timeIntervalSince1970)
     }
 
+    /// Время окончания срока в виде HH:mm — для строки источника в карточке.
+    var untilText: String { until }
+
     /// Точная строка для карточки подписки.
     var statusLine: String {
         guard status == "ok" else {

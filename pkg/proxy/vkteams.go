@@ -218,6 +218,21 @@ func vkTeamsTurnAddresses(urls []string) []string {
 	return out
 }
 
+// CheckVKTeamsFallback — ручная проверка канала: один проход гостевой сессии.
+//
+// 🎯 Вызывается кнопкой в приложении: человек хочет убедиться, что VK Teams
+// доступен в текущей сети. Маркер пишется и здесь (успех или причина), поэтому
+// UI после вызова сразу видит точный результат.
+//
+// cachePath — путь к creds-pool.json: маркер кладётся рядом с ним.
+func CheckVKTeamsFallback(ctx context.Context, cachePath string) (int, error) {
+	creds, err := fetchVKTeamsCreds(ctx, vkTeamsMarkerPath(cachePath))
+	if err != nil {
+		return 0, err
+	}
+	return len(creds.Addresses), nil
+}
+
 // vkTeamsPostJSON — POST с JSON-телом; ошибка содержит HTTP-код, чтобы выше
 // можно было отличить «подписка отозвана» от «сеть недоступна».
 func vkTeamsPostJSON(ctx context.Context, client *http.Client, endpoint string, body []byte, hdr map[string]string) (map[string]any, error) {

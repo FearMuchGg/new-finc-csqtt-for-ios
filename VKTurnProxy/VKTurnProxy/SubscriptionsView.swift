@@ -233,6 +233,11 @@ struct SubscriptionsView: View {
             }
         }
         .navigationTitle("Subscriptions")
+        .task {
+            for sub in store.subscriptions where sub.kind == nil {
+                await store.refresh(sub.id)
+            }
+        }
         .toolbar {
             Button {
                 error = nil

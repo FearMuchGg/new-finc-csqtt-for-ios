@@ -23,39 +23,66 @@ import Foundation
 enum SubscriptionParser {
 
     /// Метаданные подписки TURNPLUS, которые лежат рядом с серверами.
+    ///
+    /// 🎯 `credsUrl`/`token`/`credsKey` — ОПЦИОНАЛЬНЫ: панель может отдать
+    /// подписку вообще без удалённого минтера (например, при выключенной
+    /// выдаче v2), оставив только legacy-поле `hashes`. Это не делает ответ
+    /// «не TURNPLUS» — формат распознаётся по структуре профилей.
     struct TurnplusMeta {
         var credsUrl: String
         var token: String
+        /// Ключ минтера (Android пишет `credsKey`/`creds_key`); в iOS не
+        /// используется, но сохраняется, чтобы не терялся при разборе.
+        var credsKey: String = ""
+        /// Имя подписки из ответа (`subscriptionName`/`groupName`).
+        var name: String = ""
+        /// true — панель прислала рабочий адрес минтера.
+        var hasRemoteCreds: Bool { !credsUrl.isEmpty }
     }
 
-    /// Достаёт `credsUrl` + `credsToken` из ответа TURNPLUS.
+    /// Достаёт метаданные подписки TURNPLUS из ответа сервиса.
     ///
     /// 🚨 Токен НЕ пишется в логи и НЕ возвращается в UI: вызывающий кладёт
     /// его в Keychain через TurnplusTokenStore. Здесь он только передаётся.
+    ///
+    /// 🎯 Главное правило: наличие `credsUrl`/`credsToken` НЕ является условием
+    /// распознавания TURNPLUS. Формат определяется по структуре ответа, а
+    /// минтер — необязательная деталь. Иначе подписка без v2-выдачи читалась
+    /// как «обычная», UI терял блок кредов, а движок шёл по мёртвой ссылке.
     static func turnplusMeta(_ data: Data) -> TurnplusMeta? {
         guard let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
         // Профили лежат либо в корневом объекте, либо корневым массивом.
+        let root: [String: Any]
         let profiles: [[String: Any]]
         if let dict = object as? [String: Any] {
-            if let list = dict["profiles"] as? [[String: Any]] { profiles = list }
-            else if let list = dict["servers"] as? [[String: Any]] { profiles = list }
+            if let list = dict["profiles"] as? [[String: Any]] { profiles = list; root = dict }
+            else if let list = dict["servers"] as? [[String: Any]] { profiles = list; root = dict }
             else { return nil }
         } else if let array = object as? [[String: Any]] {
+            // Корневой массив профилей — метаданных в корне нет.
             profiles = array
+            root = [:]
         } else {
             return nil
         }
-        // 🚨 Алиасы: Android-клиент пишет `credsurl` / `creds_url` / `creds` и
-        // `credstoken` / `creds_token`, а старый код читал только camelCase —
-        // из-за этого метаданные минтера терялись на новом формате.
-        for profile in profiles {
-            let url = string(profile, ["credsUrl", "credsurl", "creds_url", "creds"])
-            let token = string(profile, ["credsToken", "credstoken", "creds_token", "token"])
-            if let url, let token {
-                return TurnplusMeta(credsUrl: url, token: token)
-            }
+        // 🎯 Признак TURNPLUS — структура профиля: peer (адрес+порт) и пароль.
+        // Всё остальное (credsUrl, hashes, csqtt-флаг) вторично.
+        let hasWdttProfile = profiles.contains { profile in
+            string(profile, ["peer"]) != nil && string(profile, ["password", "pass"]) != nil
         }
-        return nil
+        guard hasWdttProfile else { return nil }
+
+        // Метаданные минтера ищем в ДВУХ местах: сначала в корне ответа, затем
+        // в первом профиле (исторический формат клал их туда).
+        let first = profiles.first ?? [:]
+        func pick(_ keys: [String]) -> String {
+            string(root, keys) ?? string(first, keys) ?? ""
+        }
+        return TurnplusMeta(
+            credsUrl: pick(["credsUrl", "credsurl", "creds_url", "creds"]),
+            token: pick(["credsToken", "credstoken", "creds_token"]),
+            credsKey: pick(["credsKey", "credskey", "creds_key"]),
+            name: string(root, ["subscriptionName", "groupName", "name"]) ?? "")
     }
 
     static func parse(data: Data,

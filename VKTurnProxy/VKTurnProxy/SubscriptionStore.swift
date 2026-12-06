@@ -451,14 +451,25 @@ final class SubscriptionStore: ObservableObject {
     /// 🚨 Токен НЕ кладётся в Subscription (она уезжает в бэкап и в
     /// UserDefaults) — только в Keychain. В подписке остаётся лишь признак
     /// типа и адрес сервиса.
+    ///
+    /// 🎯 Фикс #3: если панель временно отдала JSON без `credsUrl`/`credsToken`
+    /// (выдача v2 выключена, пришёл только legacy `hashes`), прежняя тройка
+    /// НЕ затирается. Иначе рабочая подписка на ровном месте теряла минтер,
+    /// и кнопки кредов становились бесполезны до повторного добавления.
     private func applyTurnplusMeta(_ meta: SubscriptionParser.TurnplusMeta?, to sub: inout Subscription) {
         guard let meta else { return }
         sub.kind = Turnplus.kind
-        sub.credsUrl = meta.credsUrl
-        if !TurnplusTokenStore.save(meta.token) {
+        // Пустой credsUrl в ответе = «панель его не прислала», а не «сотри».
+        // Записываем только непустое: прогретые настройки важнее пустоты.
+        if !meta.credsUrl.isEmpty { sub.credsUrl = meta.credsUrl }
+        // Токен — та же логика: пустой не трогает Keychain, иначе затрёт
+        // действующий токен и следующий запрос к минтеру уйдёт как анонимный.
+        if !meta.token.isEmpty, !TurnplusTokenStore.save(meta.token) {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: не удалось сохранить токен в Keychain")
         }
-        SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана, credsUrl=\(meta.credsUrl), token=\(TurnplusTokenStore.masked(meta.token))")
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана, credsUrl="
+            + (meta.credsUrl.isEmpty ? "(не прислан, оставлен прежний \(TurnplusTokenStore.masked(sub.credsUrl)))" : meta.credsUrl)
+            + ", token=" + TurnplusTokenStore.masked(meta.token))
     }
 
     private func isLocal(_ url: URL) -> Bool {

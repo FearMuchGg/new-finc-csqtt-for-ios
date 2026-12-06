@@ -345,13 +345,23 @@ enum TurnplusCredsService {
     /// 🎯 Инварианты из android-open (`isAutonomousFallbackAllowed`):
     ///  401/403/404/400 — подписка отозвана или неверна, fallback не поможет
     ///  и только создаст лишний звонок;
-    ///  `no URL` / `bad URL` / `bad payload` — проблема в подписке, не в сети;
+    ///  `bad payload` — ответ минтера не разобрался, локальная добыча не поможет;
     ///  всё сетевое (TLS, таймаут, обрыв, 5xx, 429) — разрешено.
+    ///
+    /// 🍎 Специфика iOS: `.noCredsURL` — НЕ ошибка подписки, а её штатное
+    /// состояние, когда панель отдала JSON без выдачи v2 (только legacy
+    /// `hashes`). Удалённого минтера просто нет, и единственный источник
+    /// кредов здесь — локальная добыча через VK Teams. Отказ от fallback
+    /// оставлял бы кнопку «Request credentials» нерабочей.
     static func allowsVKTeamsFallback(_ error: Error) -> Bool {
         if let failure = error as? Failure {
             switch failure {
-            case .noToken, .noCredsURL, .badBody:
+            case .noToken, .badBody:
                 return false
+            // Нет адреса минтера — работаем локально: VK Teams умеет добыть
+            // креды без панели. Это и есть режим «локальных автокредов».
+            case .noCredsURL:
+                return true
             case .http(let code):
                 return !(code == 400 || code == 401 || code == 403 || code == 404)
             case .fallback:

@@ -621,6 +621,43 @@ enum TurnplusTokenStore {
     }
 }
 
+/// Сводка состояния кредов для одной строки в интерфейсе.
+///
+/// 🎯 Формулировки в терминах действия, а не содержимого файлов: «Готово к
+/// подключению» отвечает на вопрос «можно жать Connect?», а не перечисляет,
+/// сколько релеев и до какого часа. Подробности остаются в логах.
+///
+/// Считается по ОБОИМ источникам: для подключения годится любой — подписка
+/// или резерв VK Teams.
+enum TurnplusCredsSummary {
+    enum State { case none, expired, expiring, valid, busy }
+
+    static func state(busy: Bool = false) -> State {
+        if busy { return .busy }
+        let cache = TurnplusCredsCache.load()
+        let mark = VKTeamsFallbackMark.load()
+        let subValid = cache?.isUsable == true
+        let vkValid = mark?.isValid == true
+        if subValid || vkValid {
+            // Жив только резерв VK Teams — обновлять нечего, это «готово».
+            if !subValid { return .valid }
+            return cache?.needsRefresh == true ? .expiring : .valid
+        }
+        if cache != nil || mark != nil { return .expired }
+        return .none
+    }
+
+    static func text(_ state: State) -> String {
+        switch state {
+        case .busy: return "Обновляю…"
+        case .valid: return "Готово к подключению"
+        case .expiring: return "Скоро обновятся"
+        case .expired: return "Нужны новые креды"
+        case .none: return "Кредов нет"
+        }
+    }
+}
+
 /// Автономная добыча кредов через VK Teams — одна точка на все сценарии.
 ///
 /// 🎯 Где вызывается:

@@ -141,35 +141,14 @@ struct SubscriptionsView: View {
                             Text("Запрос уйдёт в VK Teams сразу после этого нажатия.")
                         }
 
-                        // 🎯 Точное состояние источника кредов VK Teams:
-                        // «получены в HH:mm · N relay · до HH:mm» либо
-                        // «не получены в HH:mm — причина». Строка появляется,
-                        // только если маркер реально записан пулом (значит
-                        // fallback действительно отработал), а не «вроде был».
-                        if let mark = VKTeamsFallbackMark.load() {
-                            // «Получены» показываем только когда маркер ok И срок
-                            // ещё не вышел; иначе — точная причина неудачи.
-                            Text(mark.isValid ? mark.compactLine : mark.statusLine)
-                                .font(.caption2)
-                                .foregroundStyle(mark.isValid ? Color.green
-                                                 : (mark.status == "ok" ? Color.orange : Color.red))
-                        } else {
-                            Text("VK Teams ещё не использовался")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if let cache = TurnplusCredsCache.load(),
-                           cache.subscriptionID == sub.id,
-                           let exp = cache.earliestExpiry {
-                            Text("Креды: подписка · \(cache.creds.count) relay · до \(Self.hhmm(exp))")
-                                .font(.caption2)
-                                // Оранжевый — когда креды уже ПОРА обновлять
-                                // (остаток < 30 мин), а не только когда они
-                                // формально непригодны. Иначе строка оставалась
-                                // зелёной за минуту до истечения.
-                                .foregroundStyle(cache.needsRefresh ? Color.orange : Color.green)
-                        }
+                        // 🎯 Одна строка состояния вместо двух подробных:
+                        // «Готово к подключению», «Скоро обновятся», «Нужны
+                        // новые креды» и т.д. Точные цифры (сколько релеев, до
+                        // какого часа, откуда именно) убраны — на экране нужен
+                        // один взгляд, а не отчёт. Считается по ОБОИМ наборам.
+                        Text(TurnplusCredsSummary.text(TurnplusCredsSummary.state(busy: activeAction != nil)))
+                            .font(.caption2)
+                            .foregroundStyle(credsSummaryColor)
                     }
 
                     HStack {
@@ -431,6 +410,17 @@ struct SubscriptionsView: View {
         await store.refresh(sub.id)
         if let failure = sub.lastError {
             error = failure
+        }
+    }
+
+    /// Цвет единой строки состояния: зелёный — можно подключаться,
+    /// оранжевый — обновятся скоро, красный — нужны новые, серый — нейтрально.
+    private var credsSummaryColor: Color {
+        switch TurnplusCredsSummary.state(busy: activeAction != nil) {
+        case .valid: return .green
+        case .expiring: return .orange
+        case .expired: return .red
+        case .none, .busy: return .secondary
         }
     }
 

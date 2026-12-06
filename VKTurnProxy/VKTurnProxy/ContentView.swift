@@ -233,56 +233,27 @@ private struct ActiveServerControls: View {
                 set: { credsSource = $0 ? Turnplus.sourceTurnplus : Turnplus.sourceOwn })
     }
 
-    /// Строка под тумблером: когда истекают ОБЩИЕ креды подписки.
+    /// Одна строка состояния кредов под тумблером.
     ///
-    /// Креды одни на все серверы (привязаны к звонкам, а не к серверам),
-    /// поэтому и показываются одной строкой, а не у каждого сервера.
-    private var turnplusStatusLine: String {
+    /// 🎯 Формулировки в терминах действия («Готово к подключению»), а не
+    /// содержимого файлов: на экране нужен ответ «можно жать Connect?», а не
+    /// отчёт о том, сколько релеев и откуда пришло. Считается по ОБОИМ
+    /// источникам, поэтому живой резерв VK Teams тоже даёт «Готово».
+    private var credsSummaryLine: String {
         guard credsSource == Turnplus.sourceTurnplus else {
             return "Credentials come from your own data (VK call link / VK account)."
         }
-        guard let cache = TurnplusCredsCache.load() else {
-            return "Креды: подписки ещё нет — Настройки → Subscriptions → TURNPLUS."
-        }
-        guard let exp = cache.earliestExpiry else { return "Креды: подписка, срок неизвестен." }
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        let until = f.string(from: Date(timeIntervalSince1970: TimeInterval(exp)))
-        if !cache.isUsable {
-            return "Креды: подписка истекла в \(until) — обновите в Настройках."
-        }
-        if cache.needsRefresh {
-            return "Креды: подписка · \(cache.creds.count) relay · до \(until) (скоро обновятся)"
-        }
-        return "Креды: подписка · \(cache.creds.count) relay · до \(until)"
+        return TurnplusCredsSummary.text(TurnplusCredsSummary.state())
     }
 
-    private var turnplusStatusColor: Color {
+    private var credsSummaryColor: Color {
         guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
-        // Оранжевый — когда креды пора обновлять (остаток < 30 мин), а не
-        // только когда они формально непригодны: иначе строка выглядела
-        // зелёной за минуту до истечения.
-        guard let cache = TurnplusCredsCache.load(), !cache.needsRefresh else { return .orange }
-        return .green
-    }
-
-    /// Вторая строка рядом с первой: автономные креды VK Teams.
-    ///
-    /// 🎯 Показываем ОТДЕЛЬНО от подписки: это другой набор — свои адреса и
-    /// свой срок, и смешивать их в одной строке значит врать о происхождении.
-    /// `mark.compactLine` уже содержит «применены / не применены».
-    private var vkTeamsStatusLine: String? {
-        guard credsSource == Turnplus.sourceTurnplus else { return nil }
-        guard let mark = VKTeamsFallbackMark.load() else {
-            return "Креды: VK Teams ещё не использовался"
+        switch TurnplusCredsSummary.state() {
+        case .valid: return .green
+        case .expiring: return .orange
+        case .expired: return .red
+        case .none, .busy: return .secondary
         }
-        return mark.isValid ? mark.compactLine : mark.statusLine
-    }
-
-    private var vkTeamsStatusColor: Color {
-        guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
-        guard let mark = VKTeamsFallbackMark.load() else { return .secondary }
-        return mark.isValid ? .green : (mark.status == "ok" ? .orange : .red)
     }
 
     /// Правдиво ли текущая сессия отражает тумблер. Смена источника кредов
@@ -404,20 +375,10 @@ private struct ActiveServerControls: View {
                 }
                 .toggleStyle(.switch)
 
-                Text(turnplusStatusLine)
+                Text(credsSummaryLine)
                     .font(.caption2)
-                    .foregroundColor(turnplusStatusColor)
+                    .foregroundColor(credsSummaryColor)
                     .fixedSize(horizontal: false, vertical: true)
-
-                // Вторая строка: автономный набор VK Teams, если он есть.
-                // Отдельно от подписки — это другой источник со своим сроком
-                // и своим числом релеев (см. vkTeamsStatusLine).
-                if let vkLine = vkTeamsStatusLine {
-                    Text(vkLine)
-                        .font(.caption2)
-                        .foregroundColor(vkTeamsStatusColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
 
                 if transportSwitchNeedsReconnect {
                     Text("Reconnect to apply the credential source.")

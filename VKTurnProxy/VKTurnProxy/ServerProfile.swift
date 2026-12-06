@@ -94,12 +94,12 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var subscriptionId: UUID? = nil
     var remoteKey: String? = nil
 
-    /// Сервер берёт TURN-креды из подписки TURNPLUS, а не из своих данных.
-    ///
-    /// Без привязки к конкретной подписке: она одна на приложение, и второй
-    /// такой быть не может (SubscriptionStore.add это запрещает). Старые
-    /// сохранения поля не содержат — сервер считается «со своими данными».
-    var useSubscriptionCreds: Bool = false
+    // 🚫 Поле `useSubscriptionCreds` удалено вместе с тумблером в карточке
+    // сервера: оно было пер-серверным, а решение — глобальным, поэтому
+    // включение на одном сервере переводило на набор подписки все и затирало
+    // валидные креды VK Teams в общем пуле. Источник кредов теперь один —
+    // тумблер TURNPLUS на главном экране. Старые сохранения и бэкапы с этим
+    // ключом читаются нормально: Codable игнорирует незнакомые поля.
 
     /// Human-readable transport mode, matching the ServerMode picker labels.
     /// Used in log lines and import confirmations.
@@ -132,10 +132,6 @@ struct ServerProfile: Codable, Identifiable, Equatable {
         case csqttBoundedWrites
         case csqttGeneration
         case subscriptionId, remoteKey
-        // 🚨 Без этой строки не компилируется init(from:): он декодирует
-        // .useSubscriptionCreds, а ключа в enum не было, — и, что хуже,
-        // даже после компиляции поле молча не попадало бы в сохранение.
-        case useSubscriptionCreds
     }
 }
 
@@ -187,9 +183,6 @@ extension ServerProfile {
         // содержат, и это нормально — такой сервер считается ручным.
         if let v = try c.decodeIfPresent(UUID.self, forKey: .subscriptionId) { subscriptionId = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .remoteKey) { remoteKey = v }
-        // Галка «креды из подписки»: отсутствует в старых сохранениях —
-        // тогда false, то есть свои данные.
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .useSubscriptionCreds) { useSubscriptionCreds = v }
     }
 }
 
@@ -298,14 +291,6 @@ struct ServerSettings: Codable {
     /// Подписка этого сервера. Необязательные, чтобы старый бэкап читался.
     var subscriptionId: UUID? = nil
     var remoteKey: String? = nil
-    /// Сервер берёт TURN-креды из подписки TURNPLUS, а не из своих данных.
-    ///
-    /// Необязательное, как и соседние поля: бэкап, сделанный до появления
-    /// тумблера, читается, а отсутствие ключа означает «свои данные» —
-    /// ровно то поведение, что было у этих серверов. Хранится в бэкапе
-    /// намеренно: без него восстановление на новом устройстве молча
-    /// возвращало бы сервер на путь VK/ОК, хотя подписка у пользователя есть.
-    var useSubscriptionCreds: Bool? = nil
 
     init(_ p: ServerProfile) {
         serverName = p.serverName
@@ -336,7 +321,6 @@ struct ServerSettings: Codable {
         csqttGeneration = p.csqttGeneration.isEmpty ? nil : p.csqttGeneration
         subscriptionId = p.subscriptionId
         remoteKey = p.remoteKey
-        useSubscriptionCreds = p.useSubscriptionCreds
     }
 
     /// Rebuild a profile, filling every absent field with the ServerProfile
@@ -371,7 +355,6 @@ struct ServerSettings: Codable {
         if let v = csqttGeneration { p.csqttGeneration = v }
         if let v = subscriptionId { p.subscriptionId = v }
         if let v = remoteKey { p.remoteKey = v }
-        if let v = useSubscriptionCreds { p.useSubscriptionCreds = v }
         // A backup made before the field existed holds 2.1.9 servers.
         if p.useCsqtt && p.csqttGeneration.isEmpty { p.csqttGeneration = CsqttGeneration.v219 }
         return p

@@ -14,28 +14,6 @@ struct ServerEditView: View {
     @ObservedObject private var store = ServerStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ServerProfile
-    /// «Включено, но подписки нет» — предупреждение рядом с тумблером кредов.
-    /// Не в `draft`: это производное от состояния хранилища, а не настройка.
-    @State private var credsWarning: String?
-
-    /// Включён ли режим кредов из подписки ГЛОБАЛЬНО (тумблер на главном).
-    ///
-    /// 🚨 Нужен только для честности подписи: `TunnelConfig.make` считает режим
-    /// как `глобальный || пер-серверный`, поэтому при включённом глобальном
-    /// тумблере выключение в этой карточке ничего не меняет — и человек должен
-    /// это видеть, а не гадать, почему сервер всё равно берёт креды из подписки.
-    @AppStorage(Turnplus.sourceKey) private var credsSource = Turnplus.sourceOwn
-
-    private var credsForcedGlobally: Bool { credsSource == Turnplus.sourceTurnplus }
-
-    /// Пересчёт предупреждения «включено, а подписки нет».
-    private func refreshCredsWarning() {
-        if draft.useSubscriptionCreds && SubscriptionStore.shared.turnplusSubscription == nil {
-            credsWarning = "TURNPLUS-подписка не добавлена. Добавьте её в Настройках → Subscriptions."
-        } else {
-            credsWarning = nil
-        }
-    }
 
     // Global (not per-server) — read only to compute the cookie-mode conn cap.
     @AppStorage("vkLink") private var vkLink = ""
@@ -218,44 +196,13 @@ struct ServerEditView: View {
                         value: $draft.credPoolCooldownSeconds, in: 30...600, step: 30)
             }
 
-            // Источник TURN-кредов: свои данные (VK-ссылка / VK-аккаунт /
-            // ОК-ссылки — всё это глобальные поля Настроек) либо готовый набор
-            // из подписки TURNPLUS.
+            // 🚫 Секции «TURN credentials» здесь больше нет.
             //
-            // 🎯 Флаг ПЕР-СЕРВЕРНЫЙ, а набор кредов — ОДИН на приложение:
-            // подписка одна (SubscriptionStore.add не даёт добавить вторую),
-            // поэтому сервер не выбирает, КАКУЮ подписку взять, а только
-            // «брать ли готовое из неё». Выключен — сервер работает на своих
-            // данных ровно так, как до появления поля.
-            //
-            // Почему здесь, а не в Transport: Transport отвечает на вопрос
-            // «куда идёт туннель», а этот переключатель — «откуда берутся
-            // креды для TURN». Разные вопросы, и лимит ViewBuilder у Transport
-            // уже выбран (10 детей).
-            Section {
-                Toggle("Take credentials from subscription", isOn: $draft.useSubscriptionCreds)
-                    // Однопараметрическая форма onChange: deployment target 15/16,
-                    // а форма с двумя аргументами объявлена только в iOS 17.
-                    .onChange(of: draft.useSubscriptionCreds) { _ in refreshCredsWarning() }
-                // Предупреждение живёт рядом с тумблером: включённый режим без
-                // подписки — это состояние, из которого Connect не выйдет.
-                if let credsWarning {
-                    Text(credsWarning)
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                }
-                // Фактическое состояние важнее положения тумблера: глобальный
-                // тумблер включающий, поэтому здесь «off» может ничего не значить.
-                if credsForcedGlobally {
-                    Text("The global switch on the main screen is on, so every server takes credentials from the subscription — turning this off here will not change that.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            } header: {
-                Text("TURN credentials")
-            } footer: {
-                Text("On: the tunnel takes its TURN credentials from the TURNPLUS subscription (all its servers share one set). VK link, VK account and OK links are not used in this mode. Off: the server mints credentials from its own data, as before.")
-            }
+            // Пер-серверный флаг «брать креды из подписки» удалён: режим считался
+            // как `глобальный || пер-серверный`, поэтому включение на одном
+            // сервере переводило ВСЕ серверы на набор подписки — и затирало
+            // валидные креды, добытые через VK Teams. Источник кредов теперь
+            // один и глобальный: тумблер TURNPLUS на главном экране.
 
             // WireGuard keys/address are user-entered for Legacy / SRTP /
             // SRTP+WRAP / SRTP-WRAP-S. In SRTP-WRAP-A they are minted by the
@@ -308,10 +255,6 @@ struct ServerEditView: View {
             if draft.useCsqtt && draft.csqttDeviceID.isEmpty {
                 draft.csqttDeviceID = UUID().uuidString
             }
-            // Предупреждение пересчитываем при каждом входе: подписку могли
-            // удалить, пока экран был закрыт, и тогда «зелёный» тумблер врал бы
-            // — Connect упирался бы в отсутствие подписки.
-            refreshCredsWarning()
         }
         .navigationTitle(draft.serverName.isEmpty ? "Server" : draft.serverName)
         .navigationBarTitleDisplayMode(.inline)

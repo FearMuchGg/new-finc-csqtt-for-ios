@@ -38,6 +38,11 @@ struct Subscription: Codable, Identifiable, Equatable {
     /// НЕ токен: токен живёт в Keychain (TurnplusTokenStore).
     var credsUrl: String? = nil
 
+    /// Ключ минтера (Android пишет `credsKey`/`creds_key`). В iOS не
+    /// используется напрямую, но хранится рядом с credsUrl/credsToken, чтобы
+    /// при обновлении подписки тройка не распадалась (документ §3).
+    var credsKey: String? = nil
+
     // 🚨 Полей комнаты Cups.online здесь больше нет (cupsRoom / credsTransport /
     // cupsScope / primaryFetched): канал так и не был подключён, и UI держал
     // переключатель, который мог ответить только «не подключено». Креды

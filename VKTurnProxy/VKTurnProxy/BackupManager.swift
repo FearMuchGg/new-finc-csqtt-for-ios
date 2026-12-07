@@ -662,7 +662,16 @@ enum BackupManager {
             "https://vk.ru/call/join/", "http://vk.ru/call/join/",
             "https://m.vk.ru/call/join/", "http://m.vk.ru/call/join/",
             "m.vk.ru/call/join/", "vk.ru/call/join/",
-            "https://vk.me/join/", "http://vk.me/join/", "vk.me/join/"
+            "https://vk.me/join/", "http://vk.me/join/", "vk.me/join/",
+            // OK calls (legacy hashes from subscription JSON): strip OK prefix
+            // so the bare token survives; OK calls are not VK calls and must NOT
+            // become a vkLink.
+            "https://ok.ru/joincall/", "http://ok.ru/joincall/",
+            "https://m.ok.ru/joincall/", "http://m.ok.ru/joincall/",
+            "ok.ru/joincall/", "m.ok.ru/joincall/",
+            "https://ok.ru/join/", "http://ok.ru/join/",
+            "https://m.ok.ru/join/", "http://m.ok.ru/join/",
+            "ok.ru/join/", "m.ok.ru/join/",
         ]
         let lower = s.lowercased()
         for p in prefixes where lower.hasPrefix(p) {

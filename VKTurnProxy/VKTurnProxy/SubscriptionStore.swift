@@ -462,14 +462,27 @@ final class SubscriptionStore: ObservableObject {
         // Пустой credsUrl в ответе = «панель его не прислала», а не «сотри».
         // Записываем только непустое: прогретые настройки важнее пустоты.
         if !meta.credsUrl.isEmpty { sub.credsUrl = meta.credsUrl }
+        // Тройка credsUrl/credsToken/credsKey обновляется ЦЕЛИКОМ и только
+        // когда панель прислала новый непустой адрес: смешивать новый URL со
+        // старым ключом нельзя — сервис ответит отказом.
+        if !meta.credsUrl.isEmpty {
+            if !meta.credsKey.isEmpty { sub.credsKey = meta.credsKey }
+        } else if !meta.credsKey.isEmpty, sub.credsKey == nil {
+            // Адрес тот же (или не прислан), ключ появился впервые — сохраняем.
+            sub.credsKey = meta.credsKey
+        }
         // Токен — та же логика: пустой не трогает Keychain, иначе затрёт
         // действующий токен и следующий запрос к минтеру уйдёт как анонимный.
         if !meta.token.isEmpty, !TurnplusTokenStore.save(meta.token) {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: не удалось сохранить токен в Keychain")
         }
-        SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана, credsUrl="
-            + (meta.credsUrl.isEmpty ? "(не прислан, оставлен прежний \(TurnplusTokenStore.masked(sub.credsUrl)))" : meta.credsUrl)
-            + ", token=" + TurnplusTokenStore.masked(meta.token))
+        // В лог — только хост: сам credsUrl секретом не является, но query
+        // может нести параметры доступа, и полный URL в логе не нужен.
+        let credsUrlHost = sub.credsUrl.flatMap { URL(string: $0)?.host } ?? "нет"
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: подписка распознана"
+            + (meta.credsUrl.isEmpty ? " (credsUrl не прислан, оставлен прежний)" : "")
+            + ", credsHost=\(credsUrlHost)"
+            + ", token=\(TurnplusTokenStore.masked(meta.token))")
     }
 
     private func isLocal(_ url: URL) -> Bool {

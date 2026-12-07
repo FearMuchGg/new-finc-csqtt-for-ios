@@ -664,10 +664,13 @@ class TunnelManager: ObservableObject {
                     errorMessage = "Войдите в DION: Настройки → DION Authorization"
                     return
                 }
-                auth.withCString { ptr in
-                    _ = wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
+                let pushed = auth.withCString { ptr in
+                    wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
                 }
-                SharedLogger.shared.log("[AppDebug] DION: авторизация передана в Go; пул заполнит комната")
+                SharedLogger.shared.log("[AppDebug] DION: авторизация передана в Go (result=\(pushed)); пул заполнит комната")
+                if pushed == 0 {
+                    SharedLogger.shared.log("[AppDebug] DION: запись ОТКЛОНЕНА мостом — нужен повторный вход")
+                }
                 // Никакой предпробы: первый conn сам получит кред из комнаты.
                 wgSetVKCookieAuth(0, "", "[]")
                 wgSetOKCookieAuth(0, "")

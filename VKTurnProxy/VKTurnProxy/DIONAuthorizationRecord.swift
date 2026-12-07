@@ -24,6 +24,54 @@ struct DIONAuthorizationRecord: Codable, Equatable {
     /// Unix-время истечения refresh-токена; nil/0 — «неизвестно».
     var refreshExpiresAt: Double?
 
+    /// 🚨 Имена — snake_case, как у Go-структуры `proxy.DIONAuthorization`.
+    /// Запись уходит в мост JSON-строкой, и camelCase давал ПУСТУЮ запись:
+    /// `Valid()` в Go возвращал false, SetDIONAuthorization отклонял её, и
+    /// Connect падал с «DION: войдите в DION», хотя вход был выполнен.
+    enum CodingKeys: String, CodingKey {
+        case authorizationID = "authorization_id"
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+        case refreshExpiresAt = "refresh_expires_at"
+    }
+
+    /// Ключи записей, сохранённых до исправления (camelCase в Keychain) —
+    /// только для чтения, чтобы пользователю не пришлось входить заново.
+    private enum LegacyKeys: String, CodingKey {
+        case authorizationID, accessToken, refreshToken, refreshExpiresAt
+    }
+
+    init(authorizationID: String, accessToken: String, refreshToken: String, refreshExpiresAt: Double?) {
+        self.authorizationID = authorizationID
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.refreshExpiresAt = refreshExpiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        if let c = try? decoder.container(keyedBy: CodingKeys.self),
+           let id = try? c.decode(String.self, forKey: .authorizationID) {
+            authorizationID = id
+            accessToken = try c.decode(String.self, forKey: .accessToken)
+            refreshToken = try c.decode(String.self, forKey: .refreshToken)
+            refreshExpiresAt = try c.decodeIfPresent(Double.self, forKey: .refreshExpiresAt)
+            return
+        }
+        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+        authorizationID = try legacy.decode(String.self, forKey: .authorizationID)
+        accessToken = try legacy.decode(String.self, forKey: .accessToken)
+        refreshToken = try legacy.decode(String.self, forKey: .refreshToken)
+        refreshExpiresAt = try legacy.decodeIfPresent(Double.self, forKey: .refreshExpiresAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(authorizationID, forKey: .authorizationID)
+        try c.encode(accessToken, forKey: .accessToken)
+        try c.encode(refreshToken, forKey: .refreshToken)
+        try c.encodeIfPresent(refreshExpiresAt, forKey: .refreshExpiresAt)
+    }
+
     /// Форма записи: пустые токены и управляющие символы недопустимы.
     var isWellFormed: Bool {
         Self.token(authorizationID, limit: 256)

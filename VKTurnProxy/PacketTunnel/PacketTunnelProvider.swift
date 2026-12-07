@@ -598,10 +598,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let useDionCreds = (config["use_dion_creds"] as? Bool) ?? false
         if useDionCreds {
             if let raw = DIONAuthorizationStore.jsonForBridge() {
-                raw.withCString { ptr in
-                    _ = wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
+                let pushed = raw.withCString { ptr in
+                    wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
                 }
-                logMsg("DION: authorization read from Keychain and pushed to Go runtime")
+                logMsg("DION: authorization pushed to Go runtime (result=\(pushed))")
+                if pushed == 0 {
+                    // 0 = запись не принята (форма/срок) — без этого лога
+                    // причина видна только как «войдите в DION» из Go.
+                    logMsg("DION: the stored record was REJECTED by the bridge — sign in again")
+                }
             } else {
                 logMsg("DION: enabled but no valid authorization in Keychain — bootstrap will fail (sign in again)")
             }

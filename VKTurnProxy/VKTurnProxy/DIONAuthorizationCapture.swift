@@ -93,7 +93,17 @@ enum DIONAuthorizationCapture {
         return record.isWellFormed ? record : nil
     }
 
-    private static func trustedCookies(_ cookies: [HTTPCookie], now: Date) -> [HTTPCookie] {
+    /// Cookie-обновитель сессии.
+    ///
+    /// 🎯 DION отдаёт `vc-access-token` не всегда сразу: после входа в cookie
+    /// может лежать ТОЛЬКО `vc-refresh-token`. Именно по нему мы добываем
+    /// access нативным запросом (см. DIONAuthorizationView.refresh), поэтому
+    /// этот поиск — отдельная функция, а не часть candidate.
+    static func refreshCookie(_ cookies: [HTTPCookie], now: Date = Date()) -> HTTPCookie? {
+        trustedCookies(cookies, now: now).first { $0.name == "vc-refresh-token" }
+    }
+
+    private static func trustedCookies(_ cookies: [HTTPCookie], now: Date = Date()) -> [HTTPCookie] {
         cookies.filter {
             trustedHost($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) &&
                 ($0.expiresDate.map { $0 > now } ?? true) && token($0.value)

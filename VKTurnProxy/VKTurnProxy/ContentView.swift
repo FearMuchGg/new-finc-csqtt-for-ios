@@ -298,12 +298,11 @@ private struct ActiveServerControls: View {
         // туннель. Иначе тумблер на ОК оставлял бы Connect заблокированным
         // из-за пустого VK-поля (и наоборот) — а это ровно тот перекос, из-за
         // которого кнопка молча не нажимается.
-        // Приглашение нужно только в режиме «свои данные». В режиме TURNPLUS
-        // креды приходят из подписки, и требовать VK-ссылку было бы ошибкой,
-        // блокирующей единственный рабочий путь.
-        let inviteIssue: ConfigValidation.Issue? = credsSource == Turnplus.sourceTurnplus
-            ? nil
-            : ConfigValidation.vkLink(vkLink)
+        // Приглашение нужно только в режиме «свои данные» VK/Teams. В режимах
+        // TURNPLUS и DION креды приходят не из поля, и требовать VK-ссылку
+        // было бы ошибкой, блокирующей рабочий путь (DION вообще не знает
+        // VK-ссылок).
+        let inviteIssue = inviteValidationIssue(for: vkLink)
         var issues: [ConfigValidation.Issue?] = [
             inviteIssue,
             ConfigValidation.peerAddress(s.peerAddress),
@@ -329,6 +328,31 @@ private struct ActiveServerControls: View {
             }
         }
         return issues.compactMap { $0 }.first { $0.severity == .error }?.message
+    }
+
+    /// Проверка поля приглашений по РЕЖИМУ и по ВИДУ ссылок в нём.
+    ///
+    /// 🎯 DION и TURNPLUS не используют это поле вовсе. В VK/Teams вид
+    /// ссылки решает, какой фронт её обслуживает:
+    ///  • cookie ON — только VK-звонки (WorkSpace аккаунтом не обслуживается);
+    ///  • cookie OFF — только VK WorkSpace (гостевой вход без аккаунта), иначе
+    ///    Connect ушёл бы в закрытую анонимную VK-аптеку и вернул
+    ///    «anonymous calls are disabled».
+    private func inviteValidationIssue(for raw: String) -> ConfigValidation.Issue? {
+        if credsProvider == TunnelConfig.providerDION { return nil }
+        if credsSource == Turnplus.sourceTurnplus { return nil }
+        let lines = CallListRules.lines(raw)
+        if UserDefaults.standard.bool(forKey: "VKAuth") {
+            let vkLines = CallListRules.cookieModeLines(lines)
+            if vkLines.isEmpty {
+                return ConfigValidation.Issue(.error,
+                    "Add a VK call link (Settings → “VK Call Link”).")
+            }
+            return nil
+        }
+        if lines.contains(where: { CallListRules.isWorkspaceLink($0) }) { return nil }
+        return ConfigValidation.Issue(.error,
+            "Add a VK WorkSpace link (Settings → “Get WorkSpace call URL”), or turn on “Use VK account (cookie) auth”.")
     }
 
     /// True when Connect is blocked by a required field being empty/invalid.

@@ -396,6 +396,13 @@ enum InviteLink {
     /// ушёл бы к закрытому анонимному VK-API.
     static func tokenForGo(_ raw: String) -> String {
         if let canonical = canonicalOK(raw) { return canonical }
+        // 🚨 VK WorkSpace — ЦЕЛИКОМ, как ОК: Go различает фронт по хосту
+        // calls.myteam.mail.ru, а один код ушёл бы в VK как id звонка — и
+        // VK ответил бы «anonymous calls are disabled» (тот самый отказ,
+        // что видел пользователь при WorkSpace-ссылке).
+        if CallListRules.isWorkspaceLink(raw) {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return URL(string: raw)?.lastPathComponent ?? raw
     }
 }

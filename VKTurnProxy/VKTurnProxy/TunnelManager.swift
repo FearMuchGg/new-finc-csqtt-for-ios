@@ -677,7 +677,7 @@ class TunnelManager: ObservableObject {
                 wgClearDIONAuthorization()
             }
 
-            if config.useTurnplusCreds {
+            if !config.useDionCreds, config.useTurnplusCreds {
                 // ── TURNPLUS: креды из подписки ──────────────────────────────
                 // Никакой предпробы VK/ОК: набор лежит в общем кэше подписки и
                 // уже записан в creds-pool.json, откуда пул его прочитает при
@@ -749,7 +749,7 @@ class TunnelManager: ObservableObject {
                     errorMessage = "Креды TURNPLUS недействительны. Обновите подписку: Настройки → Subscriptions → TURNPLUS."
                     return
                 }
-            } else if config.useCookieAuth {
+            } else if !config.useDionCreds, config.useCookieAuth {
                 // ── VKAuth (non-anonymous cookie) pre-bootstrap ──────────────
                 // No captcha here. Ensure a valid logged-in cookie (show the
                 // login WebView if missing/expired), push it into the main-app
@@ -809,7 +809,7 @@ class TunnelManager: ObservableObject {
                     errorMessage = "Не удалось подключиться: \(msg)"
                     return
                 }
-            } else {
+            } else if !config.useDionCreds {
                 // Reset any stale cookie state in the main-app Go runtime so the
                 // anonymous probe below isn't accidentally gated on it.
                 wgSetVKCookieAuth(0, "", "[]")

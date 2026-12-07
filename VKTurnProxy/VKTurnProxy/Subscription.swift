@@ -484,6 +484,46 @@ enum TurnplusCredsService {
             SharedLogger.shared.log("[AppDebug] TURNPLUS: минтер недоступен (\(error.localizedDescription)) — пробую VK Teams")
             switch await VKTeamsProbe.run() {
             case .ok, .okNotApplied:
+                // 🎯 Записать полученные креды в кэш подписки, чтобы следующий
+                // Connect не просил VK Teams снова. Go уже положил их в
+                // creds-pool.json; мы читаем оттуда и сохраняем в
+                // turnplus-creds.json (кэш подписки).
+                if let poolURL = CredCache.cacheURL,
+                   let poolData = try? Data(contentsOf: poolURL),
+                   let poolFile = try? JSONDecoder().decode(CredCacheFile.self, from: poolData),
+                   !poolFile.creds.isEmpty {
+                    var subCreds: [String: TurnplusCred] = [:]
+                    for entry in poolFile.creds {
+                        let key = "vkteams-\(entry.slot)"
+                        // username зашифрован как "<unix_expiry>:<id>" (см. CredCache.loadValidCred)
+                        let parts = entry.username.split(separator: ":").map(String.init)
+                        let exp: Int64
+                        if parts.count >= 2, let expNum = Int64(parts[0]) {
+                            exp = expNum
+                        } else if let mark = VKTeamsFallbackMark.load(), let markExp = mark.expires_at {
+                            exp = markExp
+                        } else {
+                            exp = Int64(Date().timeIntervalSince1970) + 8 * 3600
+                        }
+                        let urls = (entry.addresses ?? []).map { "turn:\($0)" }
+                        subCreds[key] = TurnplusCred(
+                            u: entry.username,
+                            p: entry.password,
+                            urls: urls,
+                            exp: exp,
+                            join: nil
+                        )
+                    }
+                    let cache = TurnplusCredsCache(
+                        version: 1,
+                        subscriptionID: subscription.id,
+                        source: "vkteams",
+                        fetchedAt: Int64(Date().timeIntervalSince1970),
+                        creds: subCreds
+                    )
+                    apply(cache)
+                    SharedLogger.shared.log("[AppDebug] TURNPLUS: кэш подписки обновлён из VK Teams (\(subCreds.count) кредов)")
+                }
                 return nil
             case .failed(let reason):
                 throw Failure.fallback(reason)

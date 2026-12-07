@@ -33,11 +33,15 @@ type dionRoom struct {
 
 // DIONSession владеет ровно одной анонимной комнатой на одно VPN-соединение.
 type DIONSession struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	connector  *dionConnector
-	link       string
-	maxAge     time.Duration
+	ctx       context.Context
+	cancel    context.CancelFunc
+	connector *dionConnector
+	link      string
+	maxAge    time.Duration
+	// useUDP — транспорт профиля: из него выводится предпочтение эндпоинтов
+	// DION (3478/udp против 443/tcp). Сам кред несёт Transport, но при
+	// ротации по релеям набор может содержать оба вида.
+	useUDP     bool
 	onRotate   func()
 	onFatal    func(error)
 	mu         sync.Mutex
@@ -53,16 +57,17 @@ type DIONSession struct {
 	retryAfter time.Time
 }
 
-// NewDIONSession создаёт сессию. onRotate/onFatal могут быть nil: в iOS
-// перезапуск туннеля по ротации пока не автоматизирован — вызывающая сторона
-// получает ошибку через Credentials и логи.
-func NewDIONSession(parent context.Context, link string, onRotate func(), onFatal func(error)) *DIONSession {
-	return newDIONSession(parent, link, newDIONConnector(), DIONCallRotation, onRotate, onFatal)
+// NewDIONSession создаёт сессию. useUDP — транспорт профиля: он решает, какой
+// из пары эндпоинтов DION (3478/udp или 443/tcp) брать под новые слоты.
+// onRotate/onFatal могут быть nil: в iOS перезапуск туннеля по ротации пока не
+// автоматизирован — вызывающая сторона получает ошибку через Credentials и лог.
+func NewDIONSession(parent context.Context, link string, useUDP bool, onRotate func(), onFatal func(error)) *DIONSession {
+	return newDIONSession(parent, link, newDIONConnector(), DIONCallRotation, useUDP, onRotate, onFatal)
 }
 
-func newDIONSession(parent context.Context, link string, c *dionConnector, maxAge time.Duration, onRotate func(), onFatal func(error)) *DIONSession {
+func newDIONSession(parent context.Context, link string, c *dionConnector, maxAge time.Duration, useUDP bool, onRotate func(), onFatal func(error)) *DIONSession {
 	ctx, cancel := context.WithCancel(parent)
-	s := &DIONSession{ctx: ctx, cancel: cancel, connector: c, link: link, maxAge: maxAge, onRotate: onRotate, onFatal: onFatal}
+	s := &DIONSession{ctx: ctx, cancel: cancel, connector: c, link: link, maxAge: maxAge, useUDP: useUDP, onRotate: onRotate, onFatal: onFatal}
 	context.AfterFunc(ctx, func() {
 		s.mu.Lock()
 		if s.timer != nil {
@@ -342,7 +347,24 @@ func cloneDIONCreds(c *TURNCreds) *TURNCreds {
 func (s *DIONSession) nextCredsLocked() *TURNCreds {
 	c := s.creds
 	if len(c.dionEndpoints) != 0 {
-		c = &c.dionEndpoints[s.nextRelay%uint64(len(c.dionEndpoints))]
+		// 🎯 Только эндпоинты ОБЪЯВЛЕННОГО транспорта: пара DION — это
+		// `:3478` (udp) и `:443` (tcp), и UDP-only релей нельзя дозванивать
+		// по TCP (иначе `dial tcp :3478: i/o timeout`).
+		want := "udp"
+		if !s.useUDP {
+			want = "tcp"
+		}
+		candidates := make([]TURNCreds, 0, len(c.dionEndpoints))
+		for _, e := range c.dionEndpoints {
+			if e.Transport == "" || e.Transport == want {
+				candidates = append(candidates, e)
+			}
+		}
+		if len(candidates) == 0 {
+			// Ни одного объявленного — берём как есть: профиль сам решит.
+			candidates = c.dionEndpoints
+		}
+		c = &candidates[s.nextRelay%uint64(len(candidates))]
 		s.nextRelay++
 	}
 	selected := cloneDIONCreds(c)

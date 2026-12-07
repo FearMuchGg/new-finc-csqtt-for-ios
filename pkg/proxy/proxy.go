@@ -13,6 +13,7 @@ import (
 	mathrand "math/rand"
 	"net"
 	neturl "net/url"
+	"os"
 	"runtime"
 	"sort"
 	"strings"
@@ -673,7 +674,7 @@ func NewProxy(cfg Config) *Proxy {
 		if link == "" {
 			link = DIONAutoLink
 		}
-		p.dionSession = NewDIONSession(ctx, link, nil, func(err error) {
+		p.dionSession = NewDIONSession(ctx, link, cfg.UseUDP, nil, func(err error) {
 			log.Printf("proxy: DION остановлен: %v", err)
 		})
 		log.Printf("proxy: DION как источник TURN-кредов (link=%s, cache=%q)", link, cfg.DIONCachePath)
@@ -709,6 +710,12 @@ func NewProxy(cfg Config) *Proxy {
 		if n := len(cookieLinks()); n > 0 {
 			poolSize = 2 * n
 		}
+	}
+	// 🎯 DION-кэш не хранит транспорт: файл, записанный в другом режиме,
+	// может отдать UDP-адрес под TCP. Удаляем его до загрузки пула — комната
+	// заполнит слоты заново. VK/Teams-кэш при этом не трогается.
+	if cfg.CredsProvider == "dion" {
+		resetDIONCacheIfTransportMismatch(cfg.CredCachePath, cfg.UseUDP)
 	}
 	p.credPool = newCredPool(ctx, poolSize, cfg.CredPoolCooldown, cfg.CredCachePath, p.fetchCredsForProvider)
 	p.credPool.setColdStartTarget(cfg.NumConns)
@@ -2438,6 +2445,59 @@ func (p *Proxy) fetchCredsForProvider(allowCaptchaBlock bool, slot int) (string,
 	return creds.Addresses[0], creds, nil
 }
 
+// useUDPForCreds — транспорт релея для ЭТОГО креда.
+//
+// 🎯 Транспорт, объявленный самим кредом, важнее глобальной настройки:
+// DION отдаёт пару эндпоинтов на релей — `:3478` (UDP) и `:443` (TCP) — и
+// UDP-only эндпоинт нельзя дозванивать по TCP: получался
+// `dial tcp ...:3478: i/o timeout`, хотя комната и креды были получены
+// (лог устройства 2026-12-07 18:58). Пустой Transport — «оба допустимы»:
+// тогда решает профиль, как и раньше.
+func (p *Proxy) useUDPForCreds(creds *TURNCreds) bool {
+	if creds != nil && creds.Transport != "" {
+		return creds.Transport == "udp"
+	}
+	return p.config.UseUDP
+}
+
+// resetDIONCacheIfTransportMismatch — страховка для DION-кэша.
+//
+// 🚨 Формат кэша (credCacheEntry) НЕ хранит транспорт креда. Файл, записанный
+// при другом транспорте, отдаёт пару `:3478`(udp)/`:443`(tcp) как обычные
+// адреса, и пул может выбрать несовместимый (TCP до UDP-порта → i/o timeout,
+// лог устройства 2026-12-07 18:58). Если в файле есть слот с «чужим» портом —
+// файл удаляется целиком: комната DION заполнит пул заново за доли секунды,
+// а VK/Teams-кэш не затрагивается (у него свой путь).
+func resetDIONCacheIfTransportMismatch(path string, useUDP bool) {
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var f credCacheFile
+	if json.Unmarshal(data, &f) != nil {
+		return
+	}
+	want := "443"
+	if useUDP {
+		want = "3478"
+	}
+	for _, e := range f.Creds {
+		_, port, perr := net.SplitHostPort(e.Address)
+		if perr != nil {
+			continue
+		}
+		if port != want {
+			if os.Remove(path) == nil {
+				log.Printf("DION: кэш %q записан при другом транспорте (порт %s, нужен %s) — удалён, комната заполнит пул заново", path, port, want)
+			}
+			return
+		}
+	}
+}
+
 // fetchFreshCreds is the pool's underlying VK fetcher. It wraps GetVKCreds
 // with captcha-token bookkeeping and TURN host:port parsing. NOT serialized:
 // get() and tryFill release the pool's lock before they fetch, so mints run
@@ -3643,7 +3703,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 
 	// Connect to TURN server
 	var turnConn net.PacketConn
-	if p.config.UseUDP {
+	if p.useUDPForCreds(creds) {
 		if err := beforeDial(udpNetworkOf(turnUDPAddr), turnUDPAddr.String()); err != nil {
 			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
 		}
@@ -3724,7 +3784,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// the relay conn's own Close; and the moment is NOTED for the pool, which
 	// keeps counting the seat for the relay's second.
 	var release func() deallocVerdict
-	if p.config.UseUDP {
+	if p.useUDPForCreds(creds) {
 		release = func() deallocVerdict { return p.releaseAllocation(client, creds, connIdx) }
 	}
 	defer func() { _ = returnAllocation(relayConn, release, gave) }()
@@ -5941,7 +6001,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	// in turn.NewSTUNConn (TCP-control). Mirrors tools/turn_srtp_test
 	// transport plumbing.
 	var ctlConn net.PacketConn
-	if p.config.UseUDP {
+	if p.useUDPForCreds(creds) {
 		// Unconnected: pion writes to the relay itself, so the hook is asked
 		// here, about the relay, before the socket exists.
 		if err := beforeDialUDP(turnAddr); err != nil {
@@ -6056,7 +6116,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	// relay CONFIRMS, before the relay conn is closed — here and in the live
 	// session's Close alike (dealloc.go). Nil over TCP.
 	var release func() deallocVerdict
-	if p.config.UseUDP {
+	if p.useUDPForCreds(creds) {
 		release = func() deallocVerdict { return p.releaseAllocation(tc, creds, connIdx) }
 	}
 	abortSetup := func() {

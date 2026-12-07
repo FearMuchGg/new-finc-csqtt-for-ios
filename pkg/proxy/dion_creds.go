@@ -430,11 +430,13 @@ func dionTURNCreds(raw json.RawMessage) (*TURNCreds, error) {
 				continue
 			}
 			transport := "udp" // RFC 7065: транспорт по умолчанию для turn: URI.
+			explicitTransport := false
 			if values, exists := params["transport"]; exists {
 				if len(values) != 1 || (values[0] != "udp" && values[0] != "tcp") {
 					continue
 				}
 				transport = values[0]
+				explicitTransport = true
 			}
 			if strings.ContainsAny(address, "/@\r\n\t ") {
 				continue
@@ -446,6 +448,12 @@ func dionTURNCreds(raw json.RawMessage) (*TURNCreds, error) {
 				address = net.JoinHostPort(address, "3478")
 			}
 			host, port, err := net.SplitHostPort(address)
+			// 🎯 DION отдаёт пару эндпоинтов БЕЗ query: `:3478` — UDP, `:443` —
+			// TCP. Без этого вывода TCP-режим дозванивался до UDP-порта и
+			// получал `dial tcp :3478: i/o timeout`, хотя комната и креды есть.
+			if err == nil && !explicitTransport && port == "443" {
+				transport = "tcp"
+			}
 			n, portErr := strconv.Atoi(port)
 			if err == nil && host != "" && portErr == nil && n > 0 && n <= 65535 {
 				key := endpointKey{address, server.Username, server.Credential}

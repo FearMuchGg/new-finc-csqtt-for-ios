@@ -602,7 +602,7 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 		if link == "" {
 			link = proxy.DIONAutoLink
 		}
-		dionSession = proxy.NewDIONSession(ctx, link, nil, func(err error) {
+		dionSession = proxy.NewDIONSession(ctx, link, cfg.UseUDP, nil, func(err error) {
 			log.Printf("csqttStart: DION остановлен: %v", err)
 		})
 		// Свой фетчер: пул берёт креды из комнаты DION, а не из VK API.

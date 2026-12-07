@@ -488,14 +488,16 @@ enum TurnplusCredsService {
                 // Connect не просил VK Teams снова. Go уже положил их в
                 // creds-pool.json; мы читаем оттуда и сохраняем в
                 // turnplus-creds.json (кэш подписки).
+                // 🚨 НЕ вызываем apply(): он перезаписал бы creds-pool.json и
+                // сбросил бы last_used_at/used_on, что ускорит 486-ошибки.
                 if let poolURL = CredCache.cacheURL,
                    let poolData = try? Data(contentsOf: poolURL),
                    let poolFile = try? JSONDecoder().decode(CredCacheFile.self, from: poolData),
-                   !poolFile.creds.isEmpty {
+                   !poolFile.creds.isEmpty,
+                   CredCache.fileIsForMode(poolFile, useCookieAuth: false) {
                     var subCreds: [String: TurnplusCred] = [:]
                     for entry in poolFile.creds {
                         let key = "vkteams-\(entry.slot)"
-                        // username зашифрован как "<unix_expiry>:<id>" (см. CredCache.loadValidCred)
                         let parts = entry.username.split(separator: ":").map(String.init)
                         let exp: Int64
                         if parts.count >= 2, let expNum = Int64(parts[0]) {
@@ -521,7 +523,8 @@ enum TurnplusCredsService {
                         fetchedAt: Int64(Date().timeIntervalSince1970),
                         creds: subCreds
                     )
-                    apply(cache)
+                    cache.save()
+                    lastFailureStamp = nil
                     SharedLogger.shared.log("[AppDebug] TURNPLUS: кэш подписки обновлён из VK Teams (\(subCreds.count) кредов)")
                 }
                 return nil

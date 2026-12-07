@@ -168,6 +168,9 @@ struct AppSettings: Codable {
     /// in the backup — they live in the Keychain (VKCookieStore). Optional +
     /// `var` so Codable decodes it (nil-preserve on import). Default nil.
     var vkAuth: Bool? = nil
+    /// Провайдер TURN-кредов: "vk" (по умолчанию) или "dion". Optional и
+    /// nil-preserve: старый бэкап не сбрасывает выбор пользователя.
+    var credsProvider: String? = nil
     /// Live Activity master switch (Settings › Advanced, issue #64). A GLOBAL
     /// preference like vkAuth, so it round-trips in full backups — a setting
     /// silently lost on restore is its own debugging session. Optional + `var`

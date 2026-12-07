@@ -48,7 +48,7 @@ enum DIONCredsSummary {
 
     static func state() -> State {
         guard let snapshot = load(), snapshot.count > 0 else { return .none }
-        guard let expiry else { return .ready }
+        guard let expiry = snapshot.expiry else { return .ready }
         let remaining = expiry.timeIntervalSinceNow
         if remaining <= 0 { return .expired }
         // 30 минут — тот же порог, что у VK/Teams-пула: кред жив, но новую

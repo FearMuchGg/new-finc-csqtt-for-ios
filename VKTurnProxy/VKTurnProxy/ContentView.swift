@@ -580,6 +580,11 @@ struct SettingsView: View {
     // the cookies.
     @AppStorage("VKAuth") private var vkAuthEnabled = false
 
+    /// Создание WorkSpace-звонка: одно на всё приложение (замок живёт в
+    /// объекте, переживающем этот экран — повторный вход не должен
+    /// позволить второй звонок, пока первый ещё идёт).
+    @ObservedObject private var wsCreator = WorkspaceCallCreator.shared
+
     /// Второй источник приглашений — гостевой вход в звонки Одноклассников.
     ///
     /// 🚨 ОТДЕЛЬНОЕ поле, а не «то же самое, но другое содержимое»: VK-ссылка и
@@ -681,6 +686,17 @@ struct SettingsView: View {
     }
     private var vkLinkPrimary: String { vkLinkLines.first ?? "" }
 
+    /// Подпись под полем ссылок: сколько звонков и сколько релеев они дают.
+    /// Вынесено из `Text(...)`: две интерполяции с тернарниками внутри одного
+    /// выражения не проходили проверку типов Swift.
+    private func cookieLinksSummary(_ n: Int) -> String {
+        if n == 0 {
+            return "Add at least one call link (one per line). Each adds 2 TURN relays (~20 connections); the first line is also anonymous mode."
+        }
+        let links = "\(n) link\(n == 1 ? "" : "s")"
+        return "\(links) → \(n * 2) TURN relays, up to \(cookieConnCap) connections. First line is also the anonymous-mode call."
+    }
+
     /// Create a call with the freshly-obtained token and put its link FIRST in
     /// the field. First, not appended: `TunnelConfig.make` treats line one as
     /// the primary call, so a call created just now is the one the next
@@ -722,10 +738,10 @@ struct SettingsView: View {
                         .disableAutocorrection(true)
                 }
                 if vkAuthEnabled {
-                    let n = vkLinkLines.count
-                    Text(n == 0
-                         ? "Add at least one call link (one per line). Each adds 2 TURN relays (~20 connections); the first line is also anonymous mode."
-                         : "\(n) link\(n == 1 ? "" : "s") → \(n * 2) TURN relays, up to \(cookieConnCap) connections. First line is also the anonymous-mode call.")
+                    // 🚨 Вынесено в метод: интерполяция с двумя тернарниками
+                    // внутри Text не проходила проверку типов («unable to
+                    // type-check this expression in reasonable time»).
+                    Text(cookieLinksSummary(vkLinkLines.count))
                         .font(.caption2).foregroundColor(.secondary)
                 }
                 hint(ConfigValidation.vkLink(vkLinkPrimary))

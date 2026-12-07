@@ -53,6 +53,21 @@ jobs:
           set -o pipefail
           make -C WireGuardBridge xcframework 2>&1 | tee build-xcframework.log
 
+      - name: Generate the Xcode project
+        # 🚨 The committed .xcodeproj is a build artifact of project.yml: new
+        # Swift files (DION, WorkSpace) are listed in the YAML and would not
+        # exist in the project otherwise — the build failed with
+        # "cannot find 'DIONAuthorizationStore' in scope" for exactly that
+        # reason (run 47829798472). Generating from the YAML keeps the two in
+        # step and needs no hand-editing of project.pbxproj.
+        run: |
+          set -o pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          cd VKTurnProxy && xcodegen generate
+
       - name: Build the app (unsigned)
         run: |
           set -o pipefail

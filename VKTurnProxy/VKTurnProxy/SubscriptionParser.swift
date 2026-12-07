@@ -67,14 +67,38 @@ enum SubscriptionParser {
         }
         // 🎯 Признак TURNPLUS — структура профиля: peer (адрес+порт) и пароль.
         // Всё остальное (credsUrl, hashes, csqtt-флаг) вторично.
-        let hasWdttProfile = profiles.contains { profile in
+        // 🚨 Исключаем csqtt-профили (явный флаг csqtt: true или csqttGeneration).
+        let wdttProfiles = profiles.filter { profile in
+            (profile["csqtt"] as? Bool) != true && string(profile, ["csqttGeneration", "csqtt_generation"]) == nil
+        }
+        let hasWdttProfile = wdttProfiles.contains { profile in
             string(profile, ["peer"]) != nil && string(profile, ["password", "pass"]) != nil
         }
         guard hasWdttProfile else { return nil }
 
+        // 🎯 Дополнительный признак TURNPLUS: подписка должна иметь либо
+        // минтер, либо legacy-хеши (ok.ru/joincall), либо workersPerHash, либо
+        // имя с "turnplus". Иначе это обычная WDTT-подписка панели, и помечать
+        // её TURNPLUS нельзя — иначе UI покажет кнопки кредов, а движок пойдёт
+        // минтить через VK Teams без нужды (и заблокирует добавление второй
+        // обычной подписки проверкой «одна TURNPLUS»).
+        let hasRemoteCreds = wdttProfiles.contains { profile in
+            string(profile, ["credsUrl", "credsurl", "creds_url", "creds"]) != nil
+        } || root["credsUrl"] != nil || root["credsurl"] != nil || root["creds_url"] != nil || root["creds"] != nil
+        let hasOkHashes = wdttProfiles.contains { profile in
+            let h = string(profile, ["hashes", "vkHashes"]) ?? ""
+            return h.contains("ok.ru/joincall") || h.contains("ok.ru/join")
+        }
+        let hasWorkers = wdttProfiles.contains { profile in
+            (profile["workersPerHash"] as? Int) != nil || (profile["workers_per_hash"] as? Int) != nil
+        }
+        let nameLower = (string(root, ["subscriptionName", "groupName", "name"]) ?? "").lowercased()
+        let hasTurnplusName = nameLower.contains("turnplus")
+        guard hasRemoteCreds || hasOkHashes || hasWorkers || hasTurnplusName else { return nil }
+
         // Метаданные минтера ищем в ДВУХ местах: сначала в корне ответа, затем
         // в первом профиле (исторический формат клал их туда).
-        let first = profiles.first ?? [:]
+        let first = wdttProfiles.first ?? [:]
         func pick(_ keys: [String]) -> String {
             string(root, keys) ?? string(first, keys) ?? ""
         }

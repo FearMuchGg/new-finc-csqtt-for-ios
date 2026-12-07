@@ -30,7 +30,21 @@ import Foundation
 
 enum TurnCacheFiles {
     /// Every cache file the extension may write, by the names the Go side uses.
-    static let names = ["creds-pool.json", "creds-pool-csqtt.json"]
+    ///
+    /// 🎯 DION-пулы здесь же: «Reset TURN Cache» обязан забыть и их. Но
+    /// `vkNames` ниже — отдельный список для смены auth-режима: она не имеет
+    /// права сносить DION-креды (и наоборот), иначе переключение
+    /// VK ↔ DION уничтожало бы рабочий набор другого источника.
+    static let names = [
+        "creds-pool.json",
+        "creds-pool-csqtt.json",
+        "creds-pool-dion.json",
+        "creds-pool-dion-csqtt.json",
+    ]
+
+    /// Только VK/Teams-пулы: их чистит смена auth-режима (anon ↔ cookie ↔
+    /// turnplus). DION-файлы остаются нетронутыми.
+    static let vkNames = ["creds-pool.json", "creds-pool-csqtt.json"]
 
     struct ResetResult: Equatable {
         var deleted: [String] = []
@@ -51,9 +65,9 @@ enum TurnCacheFiles {
     /// still on disk; and a check made before the removal says nothing about a
     /// file that appeared in between. Every error that is not ENOENT is a
     /// survivor and goes to `failed`.
-    static func reset(in directory: URL, fileManager: FileManager = .default) -> ResetResult {
+    static func reset(in directory: URL, fileManager: FileManager = .default, vkOnly: Bool = false) -> ResetResult {
         var result = ResetResult()
-        for name in names {
+        for name in (vkOnly ? vkNames : names) {
             let url = directory.appendingPathComponent(name)
             do {
                 try fileManager.removeItem(at: url)

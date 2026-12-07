@@ -296,6 +296,9 @@ enum BackupManager {
         if let v = s.memstatsFastTicks { d.set(v, forKey: "memstatsFastTicks") }
         if let v = s.innerTrafficLog { d.set(v, forKey: "innerTrafficLog") }
         if let v = s.vkAuth { d.set(v, forKey: "VKAuth") }
+        // Провайдер кредов: nil-preserve — старый бэкап не должен сбрасывать
+        // выбор пользователя (VK/Teams ↔ DION) при переносе настроек.
+        if let v = s.credsProvider { d.set(v, forKey: "credsProvider") }
         // ОК-транспорт: ссылка и тумблер — независимая пара от VK. Пишутся
         // только когда есть в бэкапе (nil-preserve), чтобы старый бэкап не
         // стёр уже настроенный ОК-режим.
@@ -417,7 +420,7 @@ enum BackupManager {
     /// scratch on the next connect via the normal VK API path. Idempotent — a
     /// file that is already gone is success; a file that could not be deleted
     /// throws, after the others were still attempted.
-    static func resetTurnCache() throws {
+    static func resetTurnCache(vkOnly: Bool = false) throws {
         let dirs = containers
         guard !dirs.isEmpty else {
             // No container means the extension had nowhere to persist a pool:
@@ -433,7 +436,7 @@ enum BackupManager {
         var absent: [String] = []
         var failed: [String: String] = [:]
         for dir in dirs {
-            let result = TurnCacheFiles.reset(in: dir)
+            let result = TurnCacheFiles.reset(in: dir, vkOnly: vkOnly)
             deleted += result.deleted
             absent += result.absent
             for (name, why) in result.failed {

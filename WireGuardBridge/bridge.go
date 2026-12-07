@@ -57,6 +57,13 @@ static go_vm_stats_t go_get_vm_stats(void) {
 	r.compressed     = (uint64_t)info.compressed;
 	return r;
 }
+
+// DION: Swift передаёт указатель на C-функцию сохранения обновлённой
+// авторизации. Обёртка нужна, чтобы Go мог вызвать её через cgo.
+typedef int32_t (*dion_save_fn)(const char *json);
+static int32_t callDIONSave(void *fn, const char *json) {
+	return ((dion_save_fn)fn)(json);
+}
 */
 import "C"
 
@@ -153,7 +160,7 @@ func decodeWrapKey(useWrap bool, hexStr string) ([]byte, error) {
 
 // ProxyConfig is the JSON config passed from Swift.
 type ProxyConfig struct {
-	VKLink      string   `json:"vk_link"`
+	VKLink string `json:"vk_link"`
 	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников) в
 	// каноническом виде, каждая — отдельный звонок со своей квотой
 	// TURN-аллокаций. Пусто = VK-режим (VKLink, как раньше).
@@ -288,6 +295,21 @@ type ProxyConfig struct {
 	// falls back to the guest path.
 	UseOKCookieAuth bool `json:"use_ok_cookie_auth,omitempty"`
 
+	// ── DION как источник TURN-кредов ───────────────────────────────────
+	//
+	// CredsProvider: "" или "vk" — прежние пути (VK Calls/cookie/OK/Teams),
+	// "dion" — комната DION. 🚨 DION никогда не откатывается в VK и не
+	// требует VK-ссылки: пустая vk_link в этом режиме штатна.
+	CredsProvider string `json:"creds_provider,omitempty"`
+	// DIONLink: "dion:auto" (создать комнату самому, нужна авторизация) или
+	// dion://<room> для ручной комнаты.
+	DIONLink string `json:"dion_link,omitempty"`
+	// DIONCachePath / DIONCsqttCachePath — ОТДЕЛЬНЫЕ файлы пула DION, чтобы
+	// ни одна запись не затирала VK/Teams-креды. Пути вычисляет мост из
+	// каталога лога; клиент их не задаёт (поля служебные).
+	DIONCachePath      string `json:"dion_cache_path,omitempty"`
+	DIONCsqttCachePath string `json:"dion_csqtt_cache_path,omitempty"`
+
 	// UseWrapA enables the "SRTP-WRAP-A" 4th transport mode — wire-compatible
 	// with amurcanov's proxy-turn-vk-android server (see proxy.Config.UseWrapA
 	// + pkg/proxy/wrapa.go + getconf.go). The server provisions WireGuard via
@@ -374,6 +396,11 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 	}
 
 	// Seeded TURN creds from main app's pre-bootstrap captcha flow (optional).
+	// 🚨 В режиме DION seed не используется: креды даёт комната DION, а seed
+	// из VK/Teams-пути означал бы подмешивание чужого набора.
+	if pcfg.CredsProvider == "dion" {
+		pcfg.SeededTURN = nil
+	}
 	var seededTURN *proxy.TURNCreds
 	if pcfg.SeededTURN != nil && pcfg.SeededTURN.Address != "" {
 		seededTURN = proxy.SeedCreds(pcfg.SeededTURN.Address, pcfg.SeededTURN.Username, pcfg.SeededTURN.Password, pcfg.SeededTURN.Addresses)
@@ -384,9 +411,19 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 	// App Group container). Same directory, fixed filename. If logging
 	// wasn't configured (logFilePath == ""), persistence is silently
 	// disabled — credPool will treat empty path as "no persist".
-	var credCachePath string
+	var credCachePath, dionCachePath, dionCsqttCachePath string
 	if dir := logDir(); dir != "" {
 		credCachePath = filepath.Join(dir, "creds-pool.json")
+		// 🚨 DION пишет СВОИ файлы и не касается VK/Teams-пулов. Имена
+		// зафиксированы и на Swift-стороне (TurnCacheFiles.names).
+		dionCachePath = filepath.Join(dir, "creds-pool-dion.json")
+		dionCsqttCachePath = filepath.Join(dir, "creds-pool-dion-csqtt.json")
+	}
+	pcfg.DIONCachePath = dionCachePath
+	pcfg.DIONCsqttCachePath = dionCsqttCachePath
+	if pcfg.CredsProvider == "dion" {
+		credCachePath = dionCachePath
+		log.Printf("wgStartVKBootstrap: DION cred cache = %s (VK/Teams pool untouched)", credCachePath)
 	}
 	// Строка о состоянии кеша: пустой путь означает «контейнер App Group
 	// недоступен», и тогда каждый коннект заново получает TURN-учётки.
@@ -430,6 +467,11 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 		CredPoolCooldown: time.Duration(pcfg.CredPoolCooldownSeconds) * time.Second,
 		SeededTURN:       seededTURN,
 		CredCachePath:    credCachePath,
+		// DION: отдельный источник и отдельные файлы пула.
+		CredsProvider:      pcfg.CredsProvider,
+		DIONLink:           pcfg.DIONLink,
+		DIONCachePath:      dionCachePath,
+		DIONCsqttCachePath: dionCsqttCachePath,
 	})
 
 	// Proxy.Start blocks until the first conn is ready or a fatal error
@@ -1078,6 +1120,54 @@ func wgSetOKCookieAuth(enabled C.int32_t, cookie *C.char) {
 	proxy.SetOKCookieAuth(enabled != 0, C.GoString(cookie))
 }
 
+// wgSetDIONAuthorization — сессия создателя комнат DION.
+//
+// 🎯 Swift хранит запись в Keychain и передаёт её сюда JSON-строкой, а Go
+// возвращает обновлённую пару (после refresh) через callback: токены DION
+// ротируются, и сохранённая копия обязана следовать за ними.
+//
+// 🚨 Пустая строка или NULL — выход из DION: сессия очищается, чтобы
+// переиспользуемый процесс расширения не подхватил старую авторизацию.
+//
+// Возвращает 1 при успехе, 0 — запись невалидна или callback отсутствует.
+//
+//export wgSetDIONAuthorization
+func wgSetDIONAuthorization(raw *C.char, saveCb unsafe.Pointer) C.int32_t {
+	if raw == nil || C.GoString(raw) == "" {
+		proxy.ClearDIONAuthorization()
+		return 1
+	}
+	var auth proxy.DIONAuthorization
+	if json.Unmarshal([]byte(C.GoString(raw)), &auth) != nil || saveCb == nil {
+		return 0
+	}
+	err := proxy.SetDIONAuthorization(auth, func(next proxy.DIONAuthorization) error {
+		data, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		c := C.CString(string(data))
+		defer C.free(unsafe.Pointer(c))
+		if C.callDIONSave(saveCb, c) != 1 {
+			return errors.New("DION: сохранение авторизации не удалось")
+		}
+		return nil
+	})
+	if err != nil {
+		return 0
+	}
+	return 1
+}
+
+// wgClearDIONAuthorization — сброс сессии DION (выход или режим VK/Teams).
+// Процесс расширения переиспользуется между подключениями, поэтому
+// выключенный режим обязан СБРОСИТЬ состояние, а не оставить старое.
+//
+//export wgClearDIONAuthorization
+func wgClearDIONAuthorization() {
+	proxy.ClearDIONAuthorization()
+}
+
 // wgCheckVKTeams — ручная проверка канала VK Teams из приложения.
 //
 // 🎯 Возвращает число добытых TURN-адресов (0 — не вышло, -1 — ошибка) и
@@ -1274,6 +1364,43 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 		out = []byte(fmt.Sprintf(`{"status":"error","message":"marshal failed: %s"}`, mErr.Error()))
 	}
 	return C.CString(string(out))
+}
+
+// workspaceCallAnswer — ответ wgCreateWorkspaceCall в JSON, который читает
+// приложение. Обычный Go вне export, чтобы его мог проверить тест.
+//
+//	{"status":"ok","link":"https://calls.myteam.mail.ru/join/<code>"}
+//	{"status":"captcha","message":"…"}   сервис попросил капчу
+//	{"status":"error","message":"…"}     всё остальное, словами ошибки
+func workspaceCallAnswer(create func() (string, error)) string {
+	resp := map[string]interface{}{}
+	link, err := create()
+	switch {
+	case err == nil:
+		resp["status"] = "ok"
+		resp["link"] = link
+	case errors.Is(err, proxy.ErrWorkspaceCaptcha):
+		resp["status"] = "captcha"
+		resp["message"] = err.Error()
+	default:
+		resp["status"] = "error"
+		resp["message"] = err.Error()
+	}
+	out, mErr := json.Marshal(resp)
+	if mErr != nil {
+		out = []byte(`{"status":"error","message":"the answer could not be encoded"}`)
+	}
+	return string(out)
+}
+
+// wgCreateWorkspaceCall создаёт новый звонок VK WorkSpace гостем — без входа
+// и без cookie — из ВЫЗЫВАЮЩЕГО процесса (кнопка «Get WorkSpace call URL») и
+// возвращает его ссылку. Блокирующий: шесть HTTPS-запросов; вызывать не в
+// главном потоке. Ничего не минтится, туннель не участвует.
+//
+//export wgCreateWorkspaceCall
+func wgCreateWorkspaceCall() *C.char {
+	return C.CString(workspaceCallAnswer(proxy.CreateWorkspaceCall))
 }
 
 //export wgVersion

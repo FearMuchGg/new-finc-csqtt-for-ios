@@ -590,6 +590,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
+        // ── DION: авторизация создателя комнат ─────────────────────────────
+        // 🚨 Токены НЕ передаются в providerConfiguration (он персистится):
+        // расширение читает запись из общего Keychain само, как VK-cookie.
+        // Процесс переиспользуется, поэтому выключенный режим обязан сбросить
+        // состояние, а не оставить прошлую авторизацию.
+        let useDionCreds = (config["use_dion_creds"] as? Bool) ?? false
+        if useDionCreds {
+            if let raw = DIONAuthorizationStore.jsonForBridge() {
+                raw.withCString { ptr in
+                    _ = wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
+                }
+                logMsg("DION: authorization read from Keychain and pushed to Go runtime")
+            } else {
+                logMsg("DION: enabled but no valid authorization in Keychain — bootstrap will fail (sign in again)")
+            }
+        } else {
+            wgClearDIONAuthorization()
+        }
+
         // ── OKAuth: то же для аккаунтного пути ОК ──────────────────────────
         // Cookie не в proxy_config: читается из общего Keychain и живёт
         // только в памяти расширения. Процесс переиспользуется между

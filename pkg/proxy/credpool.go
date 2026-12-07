@@ -158,6 +158,12 @@ func (p *CredPool) Close() {
 // путь от VK. Всему остальному же VK-ссылка уже поступила в чужом виде, и
 // оба направления диспетчеризуются в GetVKCreds по isOKCallLink.
 func parseVKLinkID(link string) string {
+	// VK WorkSpace (VK Teams) — свой фронт: id несёт ТЕГ, чтобы вид ссылки
+	// доехал до GetVKCreds (creds_workspace.go). Проверяется первым: хост
+	// calls.myteam.mail.ru не может быть ни VK-, ни ОК-ссылкой.
+	if kind, code := parseCallLink(link); kind == callLinkWorkspace {
+		return workspaceLinkTag + code
+	}
 	if isOKCallLink(link) {
 		canonical, _, ok := normalizeOKCallLink(link)
 		if ok {

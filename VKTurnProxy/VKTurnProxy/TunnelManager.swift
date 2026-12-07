@@ -148,7 +148,15 @@ extension TunnelConfig {
         // Пер-серверный флаг `useSubscriptionCreds` удалён: он был пер-серверным,
         // а решение — глобальным, поэтому включение на одном сервере переводило
         // на набор подписки все и затирало валидные креды VK Teams в общем пуле.
-        let useTurnplus = (d.string(forKey: Turnplus.sourceKey) ?? Turnplus.sourceOwn) == Turnplus.sourceTurnplus
+        //
+        // 🎯 ПРОВАЙДЕР КРЕДОВ: "vk" (VK / Teams / OK / подписка TURNPLUS) или
+        // "dion" (комната DION). DION — независимый источник: VK-ссылка и
+        // cookie-режим в нём не участвуют, а TURNPLUS-подписка даёт только
+        // список серверов.
+        let credsProvider = d.string(forKey: TunnelConfig.credsProviderKey) ?? TunnelConfig.providerVK
+        let useDion = credsProvider == TunnelConfig.providerDION
+        let useTurnplus = !useDion
+            && (d.string(forKey: Turnplus.sourceKey) ?? Turnplus.sourceOwn) == Turnplus.sourceTurnplus
         // 🎯 Список, а не одна строка: каждая ОК-ссылка — отдельный звонок со
         // своей квотой TURN-аллокаций, и пул раскладывает по ним слоты
         // (pkg/proxy/oklinkpool.go). Невалидные строки отбрасываются здесь же,
@@ -159,9 +167,23 @@ extension TunnelConfig {
         let useOKCalls = okCallsEnabled && !okLinks.isEmpty
 
         let vkLink = d.string(forKey: "vkLink") ?? ""
-        let vkLines = vkLink.split(whereSeparator: { $0.isNewline })
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let allLines = CallListRules.lines(vkLink)
+        // 🎯 Какой ФОРМАТ ссылки в блоке — решает её хост, а какой допустим
+        // сейчас — режим:
+        //  • cookie-режим (VKAuth ON): только VK-звонки; WorkSpace-строка
+        //    аккаунтом не обслуживается и молча игнорируется;
+        //  • cookie OFF: только WorkSpace (гостевой вход без аккаунта) —
+        //    VK-анонимка закрыта с 2026-12-02 и не соединится.
+        // В режимах TURNPLUS/DION поле не участвует вовсе.
+        let cookieAuthOn = d.bool(forKey: "VKAuth")
+        let vkLines: [String]
+        if useTurnplus || useDion {
+            vkLines = []
+        } else if cookieAuthOn {
+            vkLines = CallListRules.cookieModeLines(allLines)
+        } else {
+            vkLines = allLines.filter { CallListRules.isWorkspaceLink($0) }
+        }
         let lines: [String] = useOKCalls ? okLinks : vkLines
         let turnServers = parseTurnServers(s.turnServerOverride)
         // Global (Settings › Advanced), not per-server: what drives this number
@@ -176,8 +198,8 @@ extension TunnelConfig {
             allowedIPs: "0.0.0.0/0",
             mtu: String(TunnelMTU.resolve(storedMTU)),
             mtuExplicit: storedMTU != TunnelMTU.automatic,
-            vkLink: useTurnplus ? "" : (lines.first ?? vkLink),
-            cookieLinks: useTurnplus ? [] : (useOKCalls ? [] : lines),
+            vkLink: (useTurnplus || useDion) ? "" : (lines.first ?? ""),
+            cookieLinks: (useTurnplus || useDion) ? [] : (useOKCalls ? [] : lines),
             okLinks: [],
             peerAddress: s.peerAddress,
             useDTLS: s.useDTLS,
@@ -206,7 +228,7 @@ extension TunnelConfig {
             // кредов, а ОК отдаёт их гостю. С включённым флагом приложение
             // открыло бы окно логина перед коннектом — шаг, который в этом
             // режиме не может ничего дать.
-            useCookieAuth: !useTurnplus && !useOKCalls && d.bool(forKey: "VKAuth"),
+            useCookieAuth: !useDion && !useTurnplus && !useOKCalls && d.bool(forKey: "VKAuth"),
             // ОК-аккаунт: только когда транспорт ОК реально выбран (есть
             // ссылки) и тумблер включён. Иначе оставляем false — расширение
             // сбросит состояние и не будет пытаться.
@@ -221,7 +243,10 @@ extension TunnelConfig {
             turnServerOverrides: turnServers,
             turnServerOverrideText: s.turnServerOverride,
             serverID: s.id,
-            serverName: s.serverName
+            serverName: s.serverName,
+            credsProvider: credsProvider,
+            useDionCreds: useDion,
+            dionLink: useDion ? TunnelConfig.dionAutoLink : ""
         )
     }
 
@@ -517,25 +542,11 @@ class TunnelManager: ObservableObject {
     /// startVPNTunnel(); the settle sleep there throws on it.
     private func runConnectAttempt(config: TunnelConfig) async {
 
-        // Set Go timezone BEFORE wgSetLogFilePath so the logger's first
-        // line ("wgSetLogFilePath: ...") gets a local-time timestamp.
-        // Without this, the first ~17 seconds of a session's logs are in
-        // UTC because wgSetLogFilePath logs immediately and timezone gets
-        // set later by the extension's startTunnel callback.
-        wgSetTimezoneOffset(Int32(TimeZone.current.secondsFromGMT()))
-
-        // Redirect Go log output (from wgProbeVKCreds and downstream) to the
-        // shared SharedLogger file. The Go runtime in the main-app process is
-        // SEPARATE from the one in the Network Extension, and the extension's
-        // wgSetLogFilePath call only configures its own runtime. Without this,
-        // pre-bootstrap Go logs (vk:, pow:, slider: etc.) go to stderr and
-        // disappear. Both processes append to the same file via the AppGroup
-        // path — fine for diagnostic logs.
-        if let path = SharedLogger.shared.logFilePath {
-            path.withCString { ptr in
-                wgSetLogFilePath(UnsafeMutablePointer(mutating: ptr))
-            }
-        }
+        // Часовой пояс и общий файл лога для Go-рантайма ЭТОГО процесса —
+        // одно правило с созданием WorkSpace-звонка из настроек
+        // (GoRuntimeLog): иначе строки до первого connect не доходят до
+        // файла, который присылает пользователь.
+        GoRuntimeLog.prepare()
 
         do {
             let manager = try await getOrCreateManager()
@@ -636,6 +647,35 @@ class TunnelManager: ObservableObject {
             // the extension's pool beside the seed, so that a cold cache has a second
             // relay to move to. Empty for a cached seed: its twin on disk carries them.
             var seedAddresses: [String] = []
+
+            if config.useDionCreds {
+                // ── DION: креды из комнаты, а не из VK ──────────────────────
+                //
+                // 🎯 VK-ссылка и cookie-режим здесь не участвуют вовсе:
+                // подписка TURNPLUS (если выбрана) дала только список
+                // серверов, а креды приходят из DION. Авторизация нужна
+                // только для автоматического создания комнаты.
+                //
+                // 🚨 Процесс расширения переиспользуется, поэтому выключенный
+                // режим обязан СБРОСИТЬ старую сессию — иначе следующий
+                // VK-коннект мог бы увидеть чужую авторизацию.
+                guard let auth = DIONAuthorizationStore.jsonForBridge() else {
+                    SharedLogger.shared.log("[AppDebug] DION: нет действующей авторизации — Connect остановлен")
+                    errorMessage = "Войдите в DION: Настройки → DION Authorization"
+                    return
+                }
+                auth.withCString { ptr in
+                    _ = wgSetDIONAuthorization(ptr, dionAuthorizationSavePointer)
+                }
+                SharedLogger.shared.log("[AppDebug] DION: авторизация передана в Go; пул заполнит комната")
+                // Никакой предпробы: первый conn сам получит кред из комнаты.
+                wgSetVKCookieAuth(0, "", "[]")
+                wgSetOKCookieAuth(0, "")
+            } else {
+                // VK/Teams-режим: сброс DION-сессии, чтобы она не пережила
+                // переключение провайдера в этом процессе.
+                wgClearDIONAuthorization()
+            }
 
             if config.useTurnplusCreds {
                 // ── TURNPLUS: креды из подписки ──────────────────────────────
@@ -898,7 +938,7 @@ class TunnelManager: ObservableObject {
             // буквально в ту же миллисекунду, когда в лог легли 8 полученных
             // кредов, — и Connect обрывался, хотя всё нужное уже было.
             let seeded = seededTURN
-            if !config.useTurnplusCreds, seeded == nil {
+            if !config.useTurnplusCreds, !config.useDionCreds, seeded == nil {
                 SharedLogger.shared.log("[AppDebug] pre-bootstrap: exhausted 5 attempts without success")
                 errorMessage = "Не удалось получить креды после 5 попыток captcha"
                 return
@@ -941,6 +981,14 @@ class TunnelManager: ObservableObject {
     /// a swallowed failure used to connect on the old mode's cache AND mark the
     /// mode as changed, so the next attempt skipped the clear altogether.
     func clearCredCacheIfAuthModeChanged(config: TunnelConfig) -> String? {
+        // 🎯 DION — отдельный мир: он пишет ТОЛЬКО свои файлы
+        // (creds-pool-dion*.json), поэтому ни прочитать, ни затереть
+        // VK/Teams-пулы не может. Чистить чужие креды при входе в этот режим
+        // нельзя: пользователь вернётся к VK/Teams и должен найти их на месте.
+        if config.useDionCreds {
+            UserDefaults.standard.set(TunnelConfig.providerDION, forKey: Self.credsProviderMarkerKey)
+            return nil
+        }
         // 🚨 ТРЕТИЙ режим, а не два. Креды из подписки TURNPLUS в файле пула
         // помечены "anon" (они не от аккаунта VK), и раньше из-за этого смена
         // «подписка ↔ свои данные» кэш НЕ очищала: оба режима были "anon".
@@ -952,18 +1000,25 @@ class TunnelManager: ObservableObject {
             : (config.useCookieAuth ? "cookie" : "anon")
         let last = UserDefaults.standard.string(forKey: "lastConnectAuthMode")
         let decision = AuthModeCacheGuard.run(last: last, current: curAuthMode) {
-            SharedLogger.shared.log("[AppDebug] auth mode changed (\(last ?? "?") → \(curAuthMode)) — clearing cred cache")
-            try BackupManager.resetTurnCache()
+            SharedLogger.shared.log("[AppDebug] auth mode changed (\(last ?? "?") → \(curAuthMode)) — clearing VK/Teams cred cache")
+            // 🚨 vkOnly: смена auth-режима НЕ имеет права сносить DION-креды.
+            try BackupManager.resetTurnCache(vkOnly: true)
         }
         if let marker = decision.marker {
             UserDefaults.standard.set(marker, forKey: "lastConnectAuthMode")
         }
+        UserDefaults.standard.set(TunnelConfig.providerVK, forKey: Self.credsProviderMarkerKey)
         if case .blocked(let reason) = decision.outcome {
             SharedLogger.shared.log("[AppDebug] auth mode changed but a cred cache SURVIVED the reset — not connecting; the mode marker stays \"\(last ?? "?")\" so the next attempt clears again")
             return reason
         }
         return nil
     }
+
+    /// Маркер последнего использованного провайдера кредов. Отдельный от
+    /// auth-режима: DION и VK живут в разных файлах, и их переключение не
+    /// должно трактоваться как смена anon/cookie.
+    private static let credsProviderMarkerKey = "lastCredsProvider"
 
     /// Block until the tunnel has settled into a terminal state.
     ///
@@ -1293,6 +1348,10 @@ class TunnelManager: ObservableObject {
                 // the shared Keychain and push it via wgSetVKCookieAuth before
                 // bootstrap (the cookie itself is NOT in this config).
                 "use_cookie_auth": config.useCookieAuth,
+                // DION: расширение само читает авторизацию из общего
+                // Keychain (токены НЕ попадают в providerConfiguration,
+                // который персистится).
+                "use_dion_creds": config.useDionCreds,
                 // VKAuth call links (cookie mode): the pool spreads conns across
                 // each call's 2 TURN relays. Not a secret — just call link IDs.
                 "vk_cookie_links": config.cookieLinks,
@@ -3210,7 +3269,12 @@ class TunnelManager: ObservableObject {
             "num_conns": config.effectiveNumConnections,
             "cred_pool_cooldown_seconds": config.credPoolCooldownSeconds,
             "turn_servers": config.turnServerOverrides,
-            "use_cookie_auth": config.useCookieAuth
+            "use_cookie_auth": config.useCookieAuth,
+            // 🎯 Провайдер кредов: "vk" (прежние пути) или "dion" (комната
+            // DION). Пути к DION-пулам мост вычисляет сам из каталога лога —
+            // так приложение и расширение не могут разойтись в именах файлов.
+            "creds_provider": config.credsProvider,
+            "dion_link": config.dionLink
         ]
         // WRAP-A (amurcanov interop): the server provisions WireGuard via
         // GETCONF, so we send the password + a stable deviceID instead of WG
@@ -3824,6 +3888,22 @@ struct TunnelConfig {
     /// answers a different question.
     var serverID: UUID?
     var serverName: String = ""
+
+    // ── Провайдер TURN-кредов ────────────────────────────────────────────
+    /// Источник кредов: `TunnelConfig.providerVK` («VK / Teams») или
+    /// `TunnelConfig.providerDION` («DION»). Глобальный выбор пользователя.
+    var credsProvider: String = TunnelConfig.providerVK
+    /// true — креды берутся из комнаты DION; VK-ссылка и cookie-режим не
+    /// участвуют, а подписка TURNPLUS даёт только список серверов.
+    var useDionCreds: Bool = false
+    /// "dion:auto" (создать комнату самому) или "dion://<room>".
+    var dionLink: String = ""
+
+    /// Ключ UserDefaults с выбранным провайдером.
+    static let credsProviderKey = "credsProvider"
+    static let providerVK = "vk"
+    static let providerDION = "dion"
+    static let dionAutoLink = "dion:auto"
 }
 
 extension TunnelConfig {

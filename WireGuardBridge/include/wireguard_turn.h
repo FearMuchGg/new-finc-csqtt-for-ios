@@ -156,6 +156,24 @@ void wgSetVKCookieAuth(int32_t enabled, const char *cookie, const char *links_js
 // расширения: в providerConfiguration оно не передаётся.
 void wgSetOKCookieAuth(int32_t enabled, const char *cookie);
 
+// ── DION ────────────────────────────────────────────────────────────────────
+// Авторизация создателя комнат DION. Swift хранит запись в Keychain и
+// передаёт её JSON-строкой; Go возвращает обновлённую пару через callback
+// (refresh-токен ротируется и обязан сохраняться).
+//
+// raw == NULL или "" — выход из DION (сессия очищается в этом процессе).
+// Возвращает 1 при успехе, 0 — запись невалидна или callback пуст.
+//
+// 🚨 Сессия живёт только в памяти процесса: токены НЕ попадают в
+// providerConfiguration и НЕ уходят в бэкап.
+typedef int32_t (*dion_save_fn)(const char *json);
+int32_t wgSetDIONAuthorization(const char *raw_json, void *save_cb);
+
+/// Сброс сессии DION в этом процессе (режим VK/Teams или выход из DION).
+/// Процесс расширения переиспользуется, поэтому выключенный режим обязан
+/// сбросить состояние, а не оставить прошлую авторизацию.
+void wgClearDIONAuthorization(void);
+
 /// Ручная проверка канала VK Teams (кнопка в карточке подписки).
 ///
 /// Возвращает число добытых TURN-адресов: >0 — успех, 0 — не вышло,
@@ -243,6 +261,18 @@ const char *wgProbeVKCreds(const char *linkID, const char *vkHostIPsJSON,
                            const char *savedSID, const char *savedKey,
                            const char *savedToken1, const char *savedClientID,
                            double savedTs, double savedAttempt);
+
+// ── VK WorkSpace (VK Teams) ─────────────────────────────────────────────────
+/// Создаёт новый звонок VK WorkSpace гостем — без входа и без cookie — в
+/// ВЫЗЫВАЮЩЕМ процессе (кнопка «Get WorkSpace call URL») и возвращает его
+/// ссылку. Блокирующий: шесть HTTPS-запросов; вызывать не в главном потоке.
+/// Ничего не минтится, туннель не участвует.
+///
+/// Возвращает JSON C-строку — вызывающий обязан free():
+///   {"status":"ok",      "link":"https://calls.myteam.mail.ru/join/<code>"}
+///   {"status":"captcha", "message":"..."}
+///   {"status":"error",   "message":"..."}
+const char *wgCreateWorkspaceCall(void);
 
 /// Get library version.
 /// @return Version string

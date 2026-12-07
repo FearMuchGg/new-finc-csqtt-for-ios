@@ -227,19 +227,27 @@ private struct ActiveServerControls: View {
     /// VK-ссылкой/аккаунтом.
     @AppStorage(Turnplus.sourceKey) private var credsSource = Turnplus.sourceOwn
 
+    /// Провайдер TURN-кредов: «VK / Teams» (прежние пути) или «DION».
+    @AppStorage(TunnelConfig.credsProviderKey) private var credsProvider = TunnelConfig.providerVK
+
+    /// Создание WorkSpace-звонка: одно на всё приложение (кнопка в настройках).
+    @ObservedObject private var wsCreator = WorkspaceCallCreator.shared
+
     /// Мост к Bool для тумблера.
     private var useTurnplusCreds: Binding<Bool> {
         Binding(get: { credsSource == Turnplus.sourceTurnplus },
                 set: { credsSource = $0 ? Turnplus.sourceTurnplus : Turnplus.sourceOwn })
     }
 
-    /// Одна строка состояния кредов под тумблером.
+    /// Одна строка состояния кредов под селектором.
     ///
     /// 🎯 Формулировки в терминах действия («Готово к подключению»), а не
     /// содержимого файлов: на экране нужен ответ «можно жать Connect?», а не
-    /// отчёт о том, сколько релеев и откуда пришло. Считается по ОБОИМ
-    /// источникам, поэтому живой резерв VK Teams тоже даёт «Готово».
-    private var credsSummaryLine: String {
+    /// отчёт о том, сколько релеев и откуда пришло.
+    private var credsSummaryText: String {
+        if credsProvider == TunnelConfig.providerDION {
+            return DIONCredsSummary.text()
+        }
         guard credsSource == Turnplus.sourceTurnplus else {
             return "Credentials come from your own data (VK call link / VK account)."
         }
@@ -247,6 +255,14 @@ private struct ActiveServerControls: View {
     }
 
     private var credsSummaryColor: Color {
+        if credsProvider == TunnelConfig.providerDION {
+            switch DIONCredsSummary.state() {
+            case .ready: return .green
+            case .expiring: return .orange
+            case .expired: return .red
+            case .none: return .secondary
+            }
+        }
         guard credsSource == Turnplus.sourceTurnplus else { return .secondary }
         switch TurnplusCredsSummary.state() {
         case .valid: return .green
@@ -366,16 +382,28 @@ private struct ActiveServerControls: View {
             // TURNPLUS — готовые креды из подписки (общие для всех её серверов).
             // Свои — прежний путь: VK-ссылка/аккаунт и собственные звонки.
             VStack(alignment: .leading, spacing: 4) {
-                // 🚨 Без `$`: useTurnplusCreds — это уже Binding (computed
-                // свойство), а `$` работает только с property wrapper'ами
-                // (@State/@Binding/@AppStorage). С `$` строка не компилируется.
-                Toggle(isOn: useTurnplusCreds) {
-                    Text("TURNPLUS credentials")
-                        .font(.subheadline)
+                // 🎯 ПРОВАЙДЕР КРЕДОВ. DION — независимый источник: у него своя
+                // авторизация и свой кэш, и он не смешивается с VK/Teams.
+                Picker("Credentials", selection: $credsProvider) {
+                    Text("VK / Teams").tag(TunnelConfig.providerVK)
+                    Text("DION").tag(TunnelConfig.providerDION)
                 }
-                .toggleStyle(.switch)
+                .pickerStyle(.segmented)
 
-                Text(credsSummaryLine)
+                // Тумблер TURNPLUS существует ТОЛЬКО в режиме VK/Teams: в DION
+                // подписка служит списком серверов, а креды даёт комната.
+                if credsProvider == TunnelConfig.providerVK {
+                    // 🚨 Без `$`: useTurnplusCreds — это уже Binding (computed
+                    // свойство), а `$` работает только с property wrapper'ами
+                    // (@State/@Binding/@AppStorage). С `$` строка не компилируется.
+                    Toggle(isOn: useTurnplusCreds) {
+                        Text("TURNPLUS credentials")
+                            .font(.subheadline)
+                    }
+                    .toggleStyle(.switch)
+                }
+
+                Text(credsSummaryText)
                     .font(.caption2)
                     .foregroundColor(credsSummaryColor)
                     .fixedSize(horizontal: false, vertical: true)
@@ -606,6 +634,9 @@ struct SettingsView: View {
     @State private var showResetProfileConfirm = false
     // VKAuth (cookie login) UI state.
     @State private var showVKAuthLogin = false
+    // DION authorization UI state.
+    @State private var showDIONLogin = false
+    @State private var dionAuthStatus: String = ""
     @State private var showVKCallCreate = false
     @State private var vkCallStatus = ""
     @State private var showDeleteCookiesConfirm = false
@@ -730,6 +761,25 @@ struct SettingsView: View {
                 Text("Creates a new VK call FROM YOUR VK ACCOUNT and puts its link at the top of the field above. This is not anonymous: the call belongs to the account you confirm on the next screen, so a burner is recommended. Created from the saved VK login; the cookie-auth toggle below may stay off.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+
+                // ── WorkSpace (VK Teams): гостевой звонок без VK-аккаунта ──
+                // 🚨 Одно создание на всё приложение: замок живёт в
+                // WorkspaceCallCreator, а не в состоянии экрана — иначе
+                // повторный вход на экран позволял бы второй звонок.
+                Button {
+                    wsCreator.press()
+                } label: {
+                    Label("Get WorkSpace call URL", systemImage: "person.badge.plus")
+                }
+                .disabled(wsCreator.creating)
+                if !wsCreator.status.isEmpty {
+                    Text(wsCreator.status)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Text("Creates a new VK WorkSpace call as a guest — no VK account is used — and puts its link at the top of the field above. With “Use VK account (cookie) auth” off, the next connect joins it as a guest.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
             }
 
             // One NavigationLink per server (stable identity) — avoids the
@@ -794,6 +844,39 @@ struct SettingsView: View {
                 Text("VK Account Auth")
             } footer: {
                 Text("Non-anonymous fallback for when VK disables anonymous call join. Log in to a VK account (a burner is recommended) in an embedded browser — 2FA works. Only the session cookies are stored, in the Keychain, never in a backup. When ON the app uses ONLY this path (no anonymous fallback). Turning it OFF keeps the saved cookies for later.")
+            }
+
+            // ── DION Authorization ────────────────────────────────────────
+            // Рядом с VK: это второй способ добыть TURN-креды, но полностью
+            // независимый — своя сессия, свой кэш, никакого VK в цепочке.
+            Section {
+                HStack {
+                    Text("Session")
+                    Spacer()
+                    Text(dionAuthStatus.isEmpty ? DIONAuthorizationStore.statusText() : dionAuthStatus)
+                        .foregroundColor(DIONAuthorizationStore.load() == nil ? .secondary : .green)
+                }
+                .font(.subheadline)
+
+                Button {
+                    showDIONLogin = true
+                } label: {
+                    Label(DIONAuthorizationStore.load() == nil ? "Log in to DION…" : "Re-login to DION…",
+                          systemImage: "person.crop.circle.badge.checkmark")
+                }
+
+                if DIONAuthorizationStore.load() != nil {
+                    Button(role: .destructive) {
+                        DIONAuthorizationStore.delete()
+                        dionAuthStatus = "Сессия DION удалена"
+                    } label: {
+                        Label("Delete DION session", systemImage: "trash")
+                    }
+                }
+            } header: {
+                Text("DION Authorization")
+            } footer: {
+                Text("Sign in to DION to create temporary rooms for the DION credential source. Only account tokens are kept, in the Keychain, never in a backup or the VPN configuration. With the “DION” provider selected, the tunnel gets its TURN credentials from such a room — no VK account and no VK call link is involved.")
             }
 
             Section {
@@ -979,6 +1062,22 @@ struct SettingsView: View {
                     vkCallStatus = msg
                 case .cancelled:
                     vkCallStatus = ""
+                }
+            }
+        }
+        // DION login — отдельный паспорт, своя сессия в Keychain.
+        .sheet(isPresented: $showDIONLogin) {
+            DIONAuthorizationView { result in
+                showDIONLogin = false
+                switch result {
+                case let .harvested(record):
+                    if DIONAuthorizationStore.save(record) {
+                        dionAuthStatus = "Сессия DION сохранена"
+                    } else {
+                        dionAuthStatus = "Не удалось сохранить сессию DION"
+                    }
+                case .cancelled:
+                    break
                 }
             }
         }

@@ -145,6 +145,13 @@ targets:
       # the extension too so it can read the logged-in cookie at startTunnel
       # (shared keychain-access-group, same App Group as the rest).
       - path: VKTurnProxy/VKCookieStore.swift
+      # DIONAuthorizationRecord.swift + DIONAuthorizationStore.swift — запись
+      # авторизации DION и её Keychain-хранилище. Компилируются в расширение,
+      # чтобы startTunnel мог прочитать сессию из общего Keychain и отдать её
+      # Go-рантайму (wgSetDIONAuthorization). Токены в providerConfiguration
+      # НЕ передаются.
+      - path: VKTurnProxy/DIONAuthorizationRecord.swift
+      - path: VKTurnProxy/DIONAuthorizationStore.swift
       # DirectRouteSync.swift — the desired/applied/in-flight machine behind
       # DIRECT mode. It lives under VKTurnProxy/ rather than PacketTunnel/ for
       # ONE reason: the extension has no test target, and tools/swiftcheck

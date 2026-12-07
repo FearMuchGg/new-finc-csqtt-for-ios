@@ -320,6 +320,10 @@ struct ConnectionSettings: Codable {
     // synthesised memberwise init defaults it (existing construction sites — e.g.
     // parseWdttLink — stay unchanged).
     var vkAuth: Bool? = nil
+    /// Провайдер TURN-кредов: "vk" (по умолчанию) или "dion". Optional и
+    /// nil-preserve: старые бэкапы и ссылки режим не навязывают, устройство
+    /// без поля остаётся в VK/Teams.
+    var credsProvider: String? = nil
     // SRTP-WRAP-S (samosvalishe/free-turn-proxy). `var ... = nil` like vkAuth so
     // old backups/links decode and importers don't force the mode when absent.
     var useWrapS: Bool? = nil

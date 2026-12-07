@@ -14,6 +14,11 @@ struct SubscriptionsView: View {
     @ObservedObject private var store = SubscriptionStore.shared
     /// Серверы подписки лежат в общем хранилище профилей.
     @ObservedObject private var servers = ServerStore.shared
+    /// Провайдер кредов: при DION кнопки TURNPLUS бессмысленны (креды
+    /// приходят из комнаты DION), поэтому они скрыты.
+    private var credsProvider: String {
+        UserDefaults.standard.string(forKey: TunnelConfig.credsProviderKey) ?? TunnelConfig.providerVK
+    }
     @State private var showAdd = false
     @State private var url = ""
     @State private var name = ""
@@ -78,7 +83,7 @@ struct SubscriptionsView: View {
                     // ── TURNPLUS: источник кредов ────────────────────────
                     // Креды общие на всю подписку (привязаны к звонкам), поэтому
                     // настройки живут здесь, а не в карточке каждого сервера.
-                    if sub.isTurnplus {
+                    if sub.isTurnplus && credsProvider == TunnelConfig.providerVK {
                         Button {
                             Task { await requestTurnplusCreds(sub) }
                         } label: {
@@ -149,6 +154,12 @@ struct SubscriptionsView: View {
                         Text(TurnplusCredsSummary.text(TurnplusCredsSummary.state(busy: activeAction != nil)))
                             .font(.caption2)
                             .foregroundStyle(credsSummaryColor)
+                    } else if sub.isTurnplus {
+                        // В режиме DION подписка даёт только список серверов —
+                        // кнопки кредов TURNPLUS бессмысленны.
+                        Text("Креды: DION (из настроек «DION Authorization»)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
 
                     HStack {

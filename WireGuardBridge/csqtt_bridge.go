@@ -84,7 +84,7 @@ type csqttConfig struct {
 	// two are different protocols: a server answers the other one with silence.
 	Generation string `json:"csqtt_generation"`
 
-	VKLink                  string              `json:"vk_link"`
+	VKLink string `json:"vk_link"`
 	// OKLinks — приглашения ОК для csqtt-пула: каждая ссылка даёт свою квоту
 	// TURN-аллокаций, слоты раскладываются по ним (pkg/proxy/oklinkpool.go).
 	// Пусто = VK-режим через VKLink.
@@ -106,6 +106,12 @@ type csqttConfig struct {
 	} `json:"seeded_turn"`
 	UseCookieAuth      bool `json:"use_cookie_auth"`
 	ForceLegacyCaptcha bool `json:"force_legacy_captcha"`
+
+	// DION как источник кредов для csqtt-пула. 🚨 Свой файл кэша
+	// (creds-pool-dion-csqtt.json): VK/Teams-пул csqtt (creds-pool-csqtt.json)
+	// не должен затираться, и наоборот.
+	CredsProvider string `json:"creds_provider,omitempty"`
+	DIONLink      string `json:"dion_link,omitempty"`
 }
 
 // csqttClient is what the bridge needs from csqtt.Client — an interface so
@@ -195,6 +201,10 @@ type csqttEntry struct {
 	pool    *proxy.CredPool
 	started time.Time
 	mtu     int // the tunnel MTU of this tunnel's generation, for the provision
+
+	// dion — комната DION, когда источник кредов DION; nil в VK/Teams-режиме.
+	// Закрывается вместе с туннелем (cancel), но и явно — в stop.
+	dion *proxy.DIONSession
 
 	dialed   chan struct{} // closed when csqttDial returned, either way
 	clientMu sync.Mutex
@@ -554,6 +564,17 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 		// connects). D unifies the pools and the file.
 		cachePath = filepath.Join(dir, "creds-pool-csqtt.json")
 	}
+	// ── DION для csqtt ────────────────────────────────────────────────
+	// 🚨 Отдельный файл: csqtt-пул VK/Teams (creds-pool-csqtt.json) обязан
+	// остаться нетронутым, поэтому DION пишет в свой.
+	dionMode := cfg.CredsProvider == "dion"
+	if dionMode {
+		if dir != "" {
+			cachePath = filepath.Join(dir, "creds-pool-dion-csqtt.json")
+		}
+		cfg.SeededTURN = nil
+		log.Printf("csqttStart: DION cred cache = %s (VK/Teams csqtt pool untouched)", cachePath)
+	}
 	var seed *proxy.TURNCreds
 	if cfg.SeededTURN != nil && cfg.SeededTURN.Address != "" {
 		// The seed has always named its own relay in Addresses here; the app's
@@ -564,7 +585,8 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	pool := csqttNewPool(ctx, proxy.CredPoolConfig{
+	var dionSession *proxy.DIONSession
+	poolCfg := proxy.CredPoolConfig{
 		VKLink:      cfg.VKLink,
 		OKLinks:     cfg.OKLinks,
 		NumConns:    cfg.NumConns,
@@ -574,8 +596,39 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 		TurnPort:    cfg.TurnPort,
 		TurnServers: cfg.TurnServers,
 		SeededTURN:  seed,
-	})
-	e := &csqttEntry{ctx: ctx, cancel: cancel, pool: pool, started: time.Now(), dialed: make(chan struct{}), mtu: csqttMTU}
+	}
+	if dionMode {
+		link := cfg.DIONLink
+		if link == "" {
+			link = proxy.DIONAutoLink
+		}
+		dionSession = proxy.NewDIONSession(ctx, link, nil, func(err error) {
+			log.Printf("csqttStart: DION остановлен: %v", err)
+		})
+		// Свой фетчер: пул берёт креды из комнаты DION, а не из VK API.
+		// VK-ссылки в этом режиме не нужны и не запрашиваются.
+		poolCfg.VKLink = ""
+		poolCfg.OKLinks = nil
+		poolCfg.Fetch = func(_ bool, _ int) (string, *proxy.TURNCreds, error) {
+			creds, err := dionSession.Credentials(ctx)
+			if err != nil {
+				return "", nil, err
+			}
+			if creds == nil {
+				return "", nil, errors.New("DION не вернул креды")
+			}
+			if len(creds.Addresses) == 0 {
+				if creds.Address == "" {
+					return "", nil, errors.New("DION не вернул TURN-адрес")
+				}
+				creds.Addresses = []string{creds.Address}
+			}
+			creds.Address = creds.Addresses[0]
+			return creds.Addresses[0], creds, nil
+		}
+	}
+	pool := csqttNewPool(ctx, poolCfg)
+	e := &csqttEntry{ctx: ctx, cancel: cancel, pool: pool, started: time.Now(), dialed: make(chan struct{}), mtu: csqttMTU, dion: dionSession}
 	if gen25 {
 		e.mtu = csqtt25MTU
 	}
@@ -913,6 +966,11 @@ func csqttTurnOffImpl(handle int32) {
 	started := time.Now()
 	log.Printf("csqttTurnOff: tunnel %d stopping", e.id)
 	e.cancel()
+	if e.dion != nil {
+		// DION-комната живёт только вместе с туннелем: закрываем signaling,
+		// чтобы не держать открытый сокет и не оставлять гостя в комнате.
+		e.dion.Close()
+	}
 	// Ownership of the client is settled by publishClient's check-and-set
 	// against the cancel above: a client published before the cancel is
 	// closed HERE (its `dialed` is already closed, no wait), a client the

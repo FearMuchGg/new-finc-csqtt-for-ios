@@ -34,11 +34,11 @@ import (
 
 // Config holds proxy configuration.
 type Config struct {
-	PeerAddr         string        // vk-turn-proxy server address (host:port)
-	TurnServer       string        // override TURN server host (optional; the older pair — TurnServers wins when set)
-	TurnPort         string        // override TURN port (optional)
-	TurnServers      []string      // override TURN relays, host:port each, or TURNServersVK for VK's own in its place: replaces VK's addresses for EVERY credential, cached ones included (relayhealth.go)
-	VKLink           string        // VK call invite link or link ID
+	PeerAddr    string   // vk-turn-proxy server address (host:port)
+	TurnServer  string   // override TURN server host (optional; the older pair — TurnServers wins when set)
+	TurnPort    string   // override TURN port (optional)
+	TurnServers []string // override TURN relays, host:port each, or TURNServersVK for VK's own in its place: replaces VK's addresses for EVERY credential, cached ones included (relayhealth.go)
+	VKLink      string   // VK call invite link or link ID
 	// OKLinks — приглашения ОК (гостевой вход в звонки Одноклассников), когда
 	// пользователь выбрал этот транспорт тумблером. Каждая ссылка — отдельный
 	// звонок с собственной квотой TURN-аллокаций; слоты раскладываются по
@@ -63,6 +63,23 @@ type Config struct {
 	// (user toggling VPN, iOS killing the extension and respawning) but
 	// expires naturally on its own clock without active cleanup.
 	CredCachePath string
+
+	// ── Источник кредов (DION) ──────────────────────────────────────────
+	//
+	// CredsProvider выбирает путь получения TURN-кредов: "" или "vk" —
+	// прежнее поведение (VK Calls / VK-cookie / OK / VK Teams-пул), "dion" —
+	// комната DION и её `turn:`-эндпоинты. 🚨 DION никогда не откатывается в
+	// VK: это отдельный источник со своей авторизацией.
+	CredsProvider string
+	// DIONLink — "dion:auto" (создать комнату самому) или dion://<room>.
+	DIONLink string
+	// DIONCachePath — отдельный файл пула для DION (нативные транспорты).
+	// 🚨 НЕ совпадает с CredCachePath: DION-креды не должны затирать
+	// VK/Teams-креды, и наоборот.
+	DIONCachePath string
+	// DIONCsqttCachePath — отдельный файл пула для DION в csqtt-транспорте
+	// (у csqtt свой объект пула в том же процессе расширения).
+	DIONCsqttCachePath string
 
 	// UplinkSynthMbit and UplinkSynthSec drive the paced synthetic uplink in
 	// synth.go — a DIAGNOSTIC that answers whether the ~19 Mbit/s upload
@@ -200,6 +217,11 @@ type Proxy struct {
 	// VK-режиме и при единственной ссылке: тогда работает прежний linkID.
 	// → oklinkpool.go.
 	okPool *okLinkPool
+
+	// dionSession — комната DION, когда Config.CredsProvider == "dion".
+	// nil в VK-режиме. Пул берёт креды из её Credentials, а не из VK API.
+	// → dion_session.go.
+	dionSession *DIONSession
 
 	// Per-instance test overrides set before starting sessions. Zero uses the default.
 	dtlsHandshakeTimeout time.Duration
@@ -642,6 +664,20 @@ func NewProxy(cfg Config) *Proxy {
 		wakeCh:            make(chan struct{}),
 		startedAt:         time.Now(),
 	}
+	// ── DION: отдельный источник TURN-кредов ────────────────────────────
+	// Сессия создаётся здесь, а не в Start: пул может запросить креды сразу,
+	// как только проснётся grower. Пустая ссылка трактуется как «создай
+	// комнату сам» — это единственный режим, доступный из UI.
+	if cfg.CredsProvider == "dion" {
+		link := strings.TrimSpace(cfg.DIONLink)
+		if link == "" {
+			link = DIONAutoLink
+		}
+		p.dionSession = NewDIONSession(ctx, link, nil, func(err error) {
+			log.Printf("proxy: DION остановлен: %v", err)
+		})
+		log.Printf("proxy: DION как источник TURN-кредов (link=%s, cache=%q)", link, cfg.DIONCachePath)
+	}
 	p.pathRestart.fire = func(olderThan int64) { p.restartSessionsOlderThan(olderThan, "path change") }
 	// Wire up WRAP-A state on the constructed proxy (key + provision channel).
 	if cfg.UseWrapA {
@@ -674,7 +710,7 @@ func NewProxy(cfg Config) *Proxy {
 			poolSize = 2 * n
 		}
 	}
-	p.credPool = newCredPool(ctx, poolSize, cfg.CredPoolCooldown, cfg.CredCachePath, p.fetchFreshCreds)
+	p.credPool = newCredPool(ctx, poolSize, cfg.CredPoolCooldown, cfg.CredCachePath, p.fetchCredsForProvider)
 	p.credPool.setColdStartTarget(cfg.NumConns)
 	// A relay the pool marks UNREACHABLE ends the sessions still on it
 	// (relaymarkend.go); the pool calls this outside its lock.
@@ -1926,6 +1962,12 @@ func (p *Proxy) RefreshCaptchaURL() string {
 		log.Printf("proxy: RefreshCaptchaURL: no linkID")
 		return ""
 	}
+	if kind, _ := parseCallLink(linkID); kind != callLinkVK {
+		// Капча — это путь legacy VK; у WorkSpace-ссылки её нет, и её код
+		// не должен попасть ни в один VK-запрос.
+		log.Printf("proxy: RefreshCaptchaURL: ссылка не VK-звонок — капчи для неё нет")
+		return ""
+	}
 
 	// Pick a random client_id for the fresh request
 	vc := vkCredentialsList[mathrand.Intn(len(vkCredentialsList))]
@@ -2054,6 +2096,9 @@ func (p *Proxy) TURNServerIP() string {
 // stopTunnel doesn't return within ~26s, losing log buffers in the
 // process; bounding the wait avoids that path.
 func (p *Proxy) Stop() {
+	if p.dionSession != nil {
+		p.dionSession.Close()
+	}
 	p.cancel()
 	p.wg.Wait()
 }
@@ -2358,6 +2403,39 @@ func (p *Proxy) wakeChannelFor(err error) <-chan struct{} {
 		return park.wake
 	}
 	return p.credPool.slotAvailableChannel()
+}
+
+// fetchCredsForProvider — точка выбора источника кредов для пула.
+//
+// 🎯 DION и VK — взаимоисключающие пути: при `dion` пул никогда не ходит в
+// VK API (ни анонимно, ни cookie, ни OK), поэтому «пустая VK-ссылка» здесь
+// штатна и не должна валить bootstrap.
+func (p *Proxy) fetchCredsForProvider(allowCaptchaBlock bool, slot int) (string, *TURNCreds, error) {
+	if p.dionSession == nil {
+		return p.fetchFreshCreds(allowCaptchaBlock, slot)
+	}
+	creds, err := p.dionSession.Credentials(p.ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if creds == nil {
+		return "", nil, errors.New("DION не вернул креды")
+	}
+	// Та же нормализация адресов, что в VK-пути: пул и кэш ожидают
+	// непустой Address и проверенный host:port.
+	if len(creds.Addresses) == 0 {
+		if creds.Address == "" {
+			return "", nil, errors.New("DION не вернул TURN-адрес")
+		}
+		creds.Addresses = []string{creds.Address}
+	}
+	for _, addr := range creds.Addresses {
+		if _, _, perr := net.SplitHostPort(addr); perr != nil {
+			return "", nil, fmt.Errorf("DION: разбор TURN-адреса %q: %w", addr, perr)
+		}
+	}
+	creds.Address = creds.Addresses[0]
+	return creds.Addresses[0], creds, nil
 }
 
 // fetchFreshCreds is the pool's underlying VK fetcher. It wraps GetVKCreds

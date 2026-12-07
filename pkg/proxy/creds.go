@@ -106,21 +106,21 @@ type vkCredentials struct {
 // minted 0 creds. Two findings, both harness-verified from our own IP (see
 // 29.05.2026/proxy-turn-vk-android-1.2.2/go_client iptest_test.go MINT TEST):
 //
-//   1. Dropped 3 app_ids (52461373 VK_WEB_VKVIDEO, 52649896 VK_MVK_VKVIDEO,
-//      51781872 VK_ID_AUTH): they return error_code 3 "Unknown method passed"
-//      for calls.getAnonymousToken (method not exposed to those apps) — never
-//      produced a cred, and the wasted attempts amplified VK's per-IP captcha
-//      escalation (checkbox→slider→BOT).
+//  1. Dropped 3 app_ids (52461373 VK_WEB_VKVIDEO, 52649896 VK_MVK_VKVIDEO,
+//     51781872 VK_ID_AUTH): they return error_code 3 "Unknown method passed"
+//     for calls.getAnonymousToken (method not exposed to those apps) — never
+//     produced a cred, and the wasted attempts amplified VK's per-IP captcha
+//     escalation (checkbox→slider→BOT).
 //
-//   2. Replaced our stale secrets. Our old secrets for 6287487
-//      (QbYic1K3lEV5kTGiqlq2) and 7879029 (aR5NKGmm03GYrCiNKsaw) SOLVE the
-//      captcha fine but then VK returns error_code 10 "Internal server error"
-//      on the post-captcha getAnonymousToken MINT — the token1 they yield is
-//      mint-invalid. amurcanov's secret for 6287487 (MuAxFaKDYDOICzGnEOhp) and
-//      their 2nd app 8202606 BOTH mint a call token cleanly from the same
-//      IP/method (verified 2026-05-31: MINT OK 2/2). So the method is NOT
-//      sunset — our secrets were stale. Matched amurcanov's exact pair.
-//      (7879029 dropped: no known-good secret; re-add if one is found.)
+//  2. Replaced our stale secrets. Our old secrets for 6287487
+//     (QbYic1K3lEV5kTGiqlq2) and 7879029 (aR5NKGmm03GYrCiNKsaw) SOLVE the
+//     captcha fine but then VK returns error_code 10 "Internal server error"
+//     on the post-captcha getAnonymousToken MINT — the token1 they yield is
+//     mint-invalid. amurcanov's secret for 6287487 (MuAxFaKDYDOICzGnEOhp) and
+//     their 2nd app 8202606 BOTH mint a call token cleanly from the same
+//     IP/method (verified 2026-05-31: MINT OK 2/2). So the method is NOT
+//     sunset — our secrets were stale. Matched amurcanov's exact pair.
+//     (7879029 dropped: no known-good secret; re-add if one is found.)
 var vkCredentialsList = []vkCredentials{
 	{ClientID: "6287487", ClientSecret: "MuAxFaKDYDOICzGnEOhp"}, // VK_WEB — amurcanov's current working secret
 	{ClientID: "8202606", ClientSecret: "lMRsTiMCyPnp5vfoldmn"}, // amurcanov's 2nd stable app_id
@@ -185,6 +185,24 @@ type TURNCreds struct {
 	Password  string
 	Address   string   // host:port — primary address (= Addresses[0])
 	Addresses []string // all VK-returned TURN endpoints, len >= 1
+
+	// ── Поля источника DION (не используются VK/ОК-путями) ──────────────
+	//
+	// Transport — транспорт, объявленный самим релеем в ICE-записи:
+	// "udp" | "tcp"; пусто — оба допустимы, выбор за профилем. DION отдаёт
+	// это в query `turn:host:port?transport=tcp`, и UDP-only релей нельзя
+	// дозванивать по TCP (и наоборот).
+	Transport string
+	// RefreshAfter — момент, после которого кред не годится для НОВЫХ сессий
+	// (существующие аллокации живут до своего TTL). DION не объявляет TTL,
+	// поэтому значение консервативное: now+5m или exp-30s из username.
+	RefreshAfter time.Time
+	// Invalidated закрывается, когда комната DION завершилась: пул обязан
+	// перезапросить набор, а не переиспользовать мёртвый кред.
+	Invalidated <-chan struct{}
+	// dionEndpoints — остальные TURN-эндпоинты того же набора ICE. Пул
+	// раскладывает слоты по ним по кругу, чтобы не упереться в один релей.
+	dionEndpoints []TURNCreds
 }
 
 // isTransientNetworkError reports whether err looks like a transient network
@@ -292,6 +310,14 @@ func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, so
 		clearCookieAuthFatal()
 		log.Printf("vk: success via cookie (logged-in) path (slot 0 seed)")
 		return creds, nil
+	}
+
+	// VK WorkSpace (VK Teams) — отдельный фронт (creds_workspace.go): ни
+	// одного VK-запроса, и неудача здесь НЕ откатывается на VK-пути ниже —
+	// ссылка принадлежит не VK. Вид ссылки читается parseCallLink, единым
+	// читателем.
+	if kind, code := parseCallLink(linkID); kind == callLinkWorkspace {
+		return getVKCredsViaWorkspace(code)
 	}
 
 	// VK Calls captcha-free path (added 2026-05-17 — see creds_vkcalls.go).
@@ -578,14 +604,14 @@ func getVKCredsWithClientID(linkID string, vc vkCredentials, captchaSolver Captc
 	}
 
 	// Step 1.5: call getCallPreview (warms up the session, as in reference impl)
-	previewData := fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&access_token=%s&device_id=%s", linkID, token1, deviceID)
+	previewData := fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&access_token=%s&device_id=%s", linkID, token1, deviceID)
 	_, _ = doRequest(previewData, fmt.Sprintf("https://%s/method/calls.getCallPreview?v=5.282&client_id=%s", vkAPIHost(), vc.ClientID))
 
 	// Step 2: get anonymous call token (with captcha retry)
 	var token2 string
 	var resp map[string]interface{}
 	var err error
-	step2Data := fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
+	step2Data := fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
 
 	// buildCaptchaRetry builds the step2 body carrying a solved captcha. VK's
 	// new error_code-14 format (2026-06-24) OMITS captcha_sid — it ships only
@@ -594,10 +620,10 @@ func getVKCredsWithClientID(linkID string, vc vkCredentials, captchaSolver Captc
 	// samosvalishe/cacggghp fix); an empty captcha_sid in the body confuses VK.
 	buildCaptchaRetry := func(sid, successToken string, ts, attempt float64) string {
 		if sid == "" {
-			return fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&name=%s&access_token=%s&success_token=%s&device_id=%s",
+			return fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&name=%s&access_token=%s&success_token=%s&device_id=%s",
 				linkID, escapedName, token1, neturl.QueryEscape(successToken), deviceID)
 		}
-		return fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&name=%s&access_token=%s&captcha_key=&captcha_sid=%s&is_sound_captcha=0&success_token=%s&captcha_ts=%.3f&captcha_attempt=%d&device_id=%s",
+		return fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&name=%s&access_token=%s&captcha_key=&captcha_sid=%s&is_sound_captcha=0&success_token=%s&captcha_ts=%.3f&captcha_attempt=%d&device_id=%s",
 			linkID, escapedName, token1, sid, neturl.QueryEscape(successToken), ts, int(attempt), deviceID)
 	}
 
@@ -686,7 +712,7 @@ func getVKCredsWithClientID(linkID string, vc vkCredentials, captchaSolver Captc
 				}
 
 				if powTry < maxPoWRetries {
-					freshData := fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
+					freshData := fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
 					freshResp, freshErr := doRequest(freshData, step2URL)
 					if freshErr != nil {
 						log.Printf("vk: failed to get fresh captcha for PoW retry: %v", freshErr)
@@ -737,7 +763,7 @@ func getVKCredsWithClientID(linkID string, vc vkCredentials, captchaSolver Captc
 			// anti-bot tooling (sandbox iframe pure fetch check) but it's
 			// for analytics instrumentation, not bot blocking. The actual
 			// issue is purely session_token consumption.
-			freshData := fmt.Sprintf("vk_join_link=" + vkCallJoinBase + "%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
+			freshData := fmt.Sprintf("vk_join_link="+vkCallJoinBase+"%s&name=%s&access_token=%s&device_id=%s", linkID, escapedName, token1, deviceID)
 			if freshResp, freshErr := doRequest(freshData, step2URL); freshErr == nil {
 				if fSID, fImg, fTs, fAttempt := extractCaptcha(freshResp); fImg != "" {
 					log.Printf("vk: fetched untouched captcha for caller (was sid=%s, now sid=%s)", currentSID, fSID)
@@ -1059,7 +1085,7 @@ const vkActiveAllocationsCooldown = 11 * time.Minute
 // refreshes every ~5min during a conn's life. So the latest allocation
 // expiry timestamp is:
 //
-//   T_last_refresh + 600s, where T_last_refresh ∈ [T_conn_die - 5m, T_conn_die]
+//	T_last_refresh + 600s, where T_last_refresh ∈ [T_conn_die - 5m, T_conn_die]
 //
 // Worst case (refresh fired just before death): T_conn_die + 600s = +10m.
 // Our `lastUsedAt` is set when conn count drops to 0 (≈ T_conn_die for
@@ -1115,16 +1141,17 @@ const pauseAcquireAfterPathEvent = 500 * time.Millisecond
 // too. Result: pool wiped after 3-4 events.
 //
 // Observed multi-event cascades and their gaps:
-//   2026-05-13 20:01-20:02 — gaps 46s, 27s
-//   2026-05-14 19:43-19:45 — gaps 51s, 36s
-//   2026-05-14 14:30      — gaps ~3s + ~3s (with iface=other in middle,
-//                            handled by Variant B's 5s extended pause)
+//
+//	2026-05-13 20:01-20:02 — gaps 46s, 27s
+//	2026-05-14 19:43-19:45 — gaps 51s, 36s
+//	2026-05-14 14:30      — gaps ~3s + ~3s (with iface=other in middle,
+//	                         handled by Variant B's 5s extended pause)
 //
 // On each path event we check `gap = now - lastPathEventAt`:
 //
-//   gap < 500ms                → iOS dual-event, normal pause refresh (500ms)
-//   500ms ≤ gap < 90s           → CASCADE detected, set pause to 30s
-//   gap ≥ 90s                  → isolated event, normal pause (500ms)
+//	gap < 500ms                → iOS dual-event, normal pause refresh (500ms)
+//	500ms ≤ gap < 90s           → CASCADE detected, set pause to 30s
+//	gap ≥ 90s                  → isolated event, normal pause (500ms)
 //
 // 🚨 ARMING (2026-09-07): lastPathEventAt is recorded only by an event that
 // found LIVE sessions (a slot with active > 0) or that itself detected a
@@ -1227,12 +1254,12 @@ type credPool struct {
 	onRelayMarked func(addr string, stamp uint64) // told, outside the lock, of every relay newly marked UNREACHABLE with the proxy's hand-out stamp at the mark — the proxy ends the sessions handed that relay before it (relaymarkend.go)
 	handSeq       uint64                          // the hand-out counter, moved UNDER THE LOCK at every address handed out (get → stampHandOutLocked); a mark reads it there and the notice carries it (relaymarkend.go)
 	handStamp     map[int]uint64                  // the stamp of each connection's latest hand-out, by connIdx (recordHandOut reads it)
-	mu       sync.Mutex
-	pool     []credPoolEntry // indexed by slot index; grown lazily up to size
-	nextGen  uint64          // last claim stamp handed out — see credPoolEntry.gen
-	size     int             // pool capacity, derived from NumConns via poolSizeForNumConns
-	cooldown time.Duration   // post-failure skip-fetch window (default 5m)
-	mode     string          // credCacheModeAnon / credCacheModeCookie — fixed at creation; what the cache file is stamped with and checked against
+	mu            sync.Mutex
+	pool          []credPoolEntry // indexed by slot index; grown lazily up to size
+	nextGen       uint64          // last claim stamp handed out — see credPoolEntry.gen
+	size          int             // pool capacity, derived from NumConns via poolSizeForNumConns
+	cooldown      time.Duration   // post-failure skip-fetch window (default 5m)
+	mode          string          // credCacheModeAnon / credCacheModeCookie — fixed at creation; what the cache file is stamped with and checked against
 
 	// The relay health (relayhealth.go, credpool_relay.go): the standing of
 	// every relay address by host:port, the user's override setting, each
@@ -1266,7 +1293,7 @@ type credPool struct {
 	// the override list's re-resolution (credpool_relay.go reresolveOverride)
 	overrideResolving  bool
 	overrideResolvedAt time.Time
-	saverDone     chan struct{} // closed when runPeriodicSave has written its last file (tests wait for it)
+	saverDone          chan struct{} // closed when runPeriodicSave has written its last file (tests wait for it)
 
 	// holders is the pool's record of the leases still out — get() has handed
 	// them out, release() has not yet taken them back — by WHAT each was taken
@@ -1476,11 +1503,11 @@ func leaseKeyOf(slot int, creds *TURNCreds) leaseKey {
 //
 // History — formula bumped twice in two days:
 //
-//   * 2026-05-10 build 70: ceil(n * 1.5 / 10) → ceil(n * 2.5 / 10).
+//   - 2026-05-10 build 70: ceil(n * 1.5 / 10) → ceil(n * 2.5 / 10).
 //     The previous +50% buffer (3 working + 2 spare for typical N=30)
 //     was empirically insufficient for rapid-flap saturation cascades.
 //
-//   * 2026-05-10 build 73: ceil(n * 2.5 / 10) → ceil(n * 4 / 10).
+//   - 2026-05-10 build 73: ceil(n * 2.5 / 10) → ceil(n * 4 / 10).
 //     Build 72's smart-pause + pool=8 worked perfectly for SINGLE
 //     transitions (vpn.wifi.3.log: WiFi→LTE recovery 7.5s, 0 quota
 //     errors). But back-to-back transitions saturate disjoint slot
@@ -1504,18 +1531,19 @@ func leaseKeyOf(slot int, creds *TURNCreds) leaseKey {
 // pool=12 covers practically all real-world scenarios.
 //
 // Examples (cred slots → max conns at 10/slot, of which N for live
-//          conns, remainder are spare):
-//   n=1..4   → 2 (clamped to 2 for refresh insurance)
-//   n=5..7   → 4 (was 2 with old formula)
-//   n=8..12  → 4-5
-//   n=13..17 → 6-7
-//   n=18..22 → 8-9
-//   n=23..27 → 10-11
-//   n=28..32 → 12 (typical NumConns=30: 3 for conns + 9 spare)
-//   n=33..37 → 14
-//   n=38..42 → 16-17
-//   n=43..47 → 18-19
-//   n=48..52 → 20 (typical NumConns=50: 5 for conns + 15 spare)
+//
+//	       conns, remainder are spare):
+//	n=1..4   → 2 (clamped to 2 for refresh insurance)
+//	n=5..7   → 4 (was 2 with old formula)
+//	n=8..12  → 4-5
+//	n=13..17 → 6-7
+//	n=18..22 → 8-9
+//	n=23..27 → 10-11
+//	n=28..32 → 12 (typical NumConns=30: 3 for conns + 9 spare)
+//	n=33..37 → 14
+//	n=38..42 → 16-17
+//	n=43..47 → 18-19
+//	n=48..52 → 20 (typical NumConns=50: 5 for conns + 15 spare)
 //
 // Trade-off: each extra spare slot is one more cred VK needs to issue
 // (PoW + slider, ~20-60 sec but happens in background after pre-bootstrap)
@@ -2237,6 +2265,7 @@ func (cp *credPool) saveToDisk() {
 //     VK call). On success, fills pool[connIdx]. On failure, sets
 //     cooldown on pool[connIdx] and re-checks for fresh fallback (some
 //     other goroutine may have filled one while we were fetching).
+//
 // capText spells a slot's cap for a log line.
 func capText(capacity int) string {
 	if capacity >= unlimitedCap {
@@ -3491,9 +3520,10 @@ func (cp *credPool) armPauseAcquireBroadcastLocked() {
 // os-default during the brief window between physical interfaces).
 //
 // Motivation: vpn.over24h.log 2026-05-13 15:26 outage. Sequence was:
-//   T+0     requiresConnection cellular (Event 1)
-//   T+162ms satisfied iface=other os-default=192.168.102.4 (our TUN!)
-//   T+3.3s  satisfied iface=cellular (Event 3 — real new path)
+//
+//	T+0     requiresConnection cellular (Event 1)
+//	T+162ms satisfied iface=other os-default=192.168.102.4 (our TUN!)
+//	T+3.3s  satisfied iface=cellular (Event 3 — real new path)
 //
 // MarkInUseSlotsForPathChange on Event 1 correctly marked 6 active slots
 // and set pauseAcquireUntil = now + 500ms. By the time Event 2 fired
@@ -4223,6 +4253,7 @@ func (cp *credPool) countWithCredsLocked() int {
 //   - messages.getCallPreview / getAnonymCallToken (VK Calls free path): the 95x
 //     block — 951 "Call not found", 954 "Invalid join link". Caught here BEFORE
 //     the legacy fallback so we never solve a captcha for a doomed call/link.
+//
 // error_msg is passed through as the user-facing Message.
 func fatalCallError(resp map[string]interface{}) *CallUnavailableError {
 	errObj, ok := resp["error"].(map[string]interface{})

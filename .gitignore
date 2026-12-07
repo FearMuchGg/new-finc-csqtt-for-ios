@@ -55,3 +55,6 @@ creds.json
 .ci-art/
 
 .git-msg*.txt
+
+failed.log
+run.json

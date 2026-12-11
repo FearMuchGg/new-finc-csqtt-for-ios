@@ -274,32 +274,43 @@ final class SubscriptionStore: ObservableObject {
         defer { autoRefreshInFlight = false }
 
         // Не чаще раза в autoRefreshMinGap — см. комментарий у константы.
+        // 🚨 Метку ставим только тогда, когда шаг кредов действительно выполняется
+        // (ниже, перед refreshTurnplus): иначе вход с выключенным тумблером
+        // «съедал» окно, и включивший тумблер человек ждал пять минут впустую.
         let lastRun = UserDefaults.standard.double(forKey: Self.autoRefreshKey)
         let now = Date().timeIntervalSince1970
         if lastRun > 0, now - lastRun < Self.autoRefreshMinGap { return }
-        UserDefaults.standard.set(now, forKey: Self.autoRefreshKey)
+
+        // 🎯 Креды при входе обновляем только при включённом тумблере TURNPLUS:
+        // при выключенном кэш подписки всё равно не применяется при подключении,
+        // и запросы к сервису кредов / VK Teams тратить зря нельзя. Серверы при
+        // этом обновляются всегда — они от тумблера не зависят.
+        let turnplusOn = UserDefaults.standard.string(forKey: Turnplus.sourceKey) == Turnplus.sourceTurnplus
 
         // 🎯 Решение принимается ДО первого запроса. Если набору TURNPLUS пора
-        // обновиться (истёк или устарел по возрасту кэша), всю эту подписку
-        // закрывает refreshTurnplus — он сам сначала тянет список серверов, потом
-        // креды. Иначе выходило два GET одного и того же URL: refreshIfStale,
-        // а следом refresh внутри refreshTurnplus.
+        // обновиться (истёк или устарел по возрасту кэша) и тумблер включён,
+        // всю эту подписку закрывает refreshTurnplus — он сам сначала тянет список
+        // серверов, потом креды. Иначе выходило два GET одного и того же URL:
+        // refreshIfStale, а следом refresh внутри refreshTurnplus.
         let tp = turnplusSubscription
         let tpNeedsCreds: Bool = {
-            guard let tp else { return false }
+            guard turnplusOn, let tp else { return false }
             return TurnplusCredsService.needsAutoRefresh(TurnplusCredsCache.load(), subscriptionID: tp.id)
         }()
         var skip: Set<UUID> = []
         if tpNeedsCreds, let tp { skip.insert(tp.id) }
 
-        // Обычные подписки: только список серверов и только если он старый —
-        // дешёвый GET, но и его не делаем на каждый вход.
+        // Обычные подписки (и TURNPLUS при выключенном тумблере): только список
+        // серверов и только если он старый — дешёвый GET, но и его не делаем на
+        // каждый вход.
         await refreshIfStale(maxAge: 60 * 60, skipping: skip)
 
         // TURNPLUS: при входе тянем свежий пул, если набор устарел (не только
         // по сроку кредов, но и по возрасту кэша) — чтобы не держать старый
         // кэш с мёртвыми релеями.
+        guard turnplusOn else { return }
         guard tpNeedsCreds, let sub = tp else { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.autoRefreshKey)
         SharedLogger.shared.log("[AppDebug] TURNPLUS: набор устарел — обновляю при входе в приложение")
         await refreshTurnplus(forceCreds: true)
     }

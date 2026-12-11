@@ -264,14 +264,17 @@ struct TurnplusCredsCache: Codable {
         return remaining > Self.usableMargin
     }
 
-    /// Креды пора обновить: истекли, срок неизвестен или остаток меньше
-    /// `refreshMargin`. Отдельно от `isUsable`, потому что «можно
-    /// использовать» и «стоит обновить заранее» — разные вопросы: при остатке
-    /// в 20 минут кредом ещё можно ходить, но начинать с него новую сессию
-    /// уже не стоит.
-    var needsRefresh: Bool {
-        guard let remaining else { return true }
-        return remaining < Self.refreshMargin
+    /// Порог «устаревший набор для автообновления при входе» — 15 минут с момента
+    /// загрузки. Свежий по сроку (expiry) набор может лежать часами, но релеи в
+    /// нём могут быть мёртвыми — при входе мы всё равно тянем свежий пул, если
+    /// набор старше этого порога, чтобы не оставлять устаревший кэш.
+    static let autoRefreshMaxAge: TimeInterval = 15 * 60
+
+    /// Набор устарел для автообновления при входе: нет кэша, чужая подписка
+    /// или загружен больше `autoRefreshMaxAge` назад.
+    var isStaleForAutoRefresh: Bool {
+        let age = Date().timeIntervalSince1970 - Double(fetchedAt)
+        return age > Self.autoRefreshMaxAge
     }
 
     static var fileURL: URL? {
@@ -422,6 +425,17 @@ enum TurnplusCredsService {
         // но начинать с ним туннель — значит гарантированно упереться в его
         // истечение на первой же смене слота.
         return cache.needsRefresh
+    }
+
+    /// Нужно ли обновлять набор при входе в приложение: нет кэша, чужая
+    /// подписка, истечение срока или набор старше autoRefreshMaxAge (устаревший
+    /// пул релеев). В отличие от needsCreds, срабатывает и по возрасту кэша,
+    /// а не только по сроку кредов — чтобы автоматика тянула свежий пул, а не
+    /// держала старый.
+    static func needsAutoRefresh(_ cache: TurnplusCredsCache?, subscriptionID: UUID) -> Bool {
+        guard let cache, cache.subscriptionID == subscriptionID else { return true }
+        if cache.needsRefresh { return true }
+        return cache.isStaleForAutoRefresh
     }
 
     /// Метка последней НЕУДАЧНОЙ попытки (UserDefaults — переживает перезапуск).

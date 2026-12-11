@@ -279,15 +279,15 @@ final class SubscriptionStore: ObservableObject {
         if lastRun > 0, now - lastRun < Self.autoRefreshMinGap { return }
         UserDefaults.standard.set(now, forKey: Self.autoRefreshKey)
 
-        // 🎯 Решение принимается ДО первого запроса. Если кредам TURNPLUS пора
-        // обновиться, всю эту подписку закрывает refreshTurnplus — он сам
-        // сначала тянет список серверов, потом креды. Иначе выходило два GET
-        // одного и того же URL: refreshIfStale, а следом refresh внутри
-        // refreshTurnplus.
+        // 🎯 Решение принимается ДО первого запроса. Если набору TURNPLUS пора
+        // обновиться (истёк или устарел по возрасту кэша), всю эту подписку
+        // закрывает refreshTurnplus — он сам сначала тянет список серверов, потом
+        // креды. Иначе выходило два GET одного и того же URL: refreshIfStale,
+        // а следом refresh внутри refreshTurnplus.
         let tp = turnplusSubscription
         let tpNeedsCreds: Bool = {
             guard let tp else { return false }
-            return TurnplusCredsService.needsCreds(TurnplusCredsCache.load(), subscriptionID: tp.id)
+            return TurnplusCredsService.needsAutoRefresh(TurnplusCredsCache.load(), subscriptionID: tp.id)
         }()
         var skip: Set<UUID> = []
         if tpNeedsCreds, let tp { skip.insert(tp.id) }
@@ -296,11 +296,12 @@ final class SubscriptionStore: ObservableObject {
         // дешёвый GET, но и его не делаем на каждый вход.
         await refreshIfStale(maxAge: 60 * 60, skipping: skip)
 
-        // TURNPLUS: креды — только когда остаток меньше refreshMargin.
-        // Свежие не перезапрашиваем: каждый запрос тратит ресурс сервиса.
+        // TURNPLUS: при входе тянем свежий пул, если набор устарел (не только
+        // по сроку кредов, но и по возрасту кэша) — чтобы не держать старый
+        // кэш с мёртвыми релеями.
         guard tpNeedsCreds, let sub = tp else { return }
-        SharedLogger.shared.log("[AppDebug] TURNPLUS: креды на исходе — обновляю при входе в приложение")
-        await refreshTurnplus(forceCreds: false)
+        SharedLogger.shared.log("[AppDebug] TURNPLUS: набор устарел — обновляю при входе в приложение")
+        await refreshTurnplus(forceCreds: true)
     }
 
     func resetDevice(_ id: UUID) {

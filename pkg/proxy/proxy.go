@@ -2728,6 +2728,10 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	observation.suspended = observation.suspended || p.wakeEpoch.Load() != wakeEpoch
 	p.notePeerHandshake(sessCtx, connIdx, sessGen, turnAddr, observation, err)
 	if err != nil {
+		// DTLS не поднялся: allocation прошёл, а peer молчит. Курсор
+		// двигается к следующему адресу — ротация seeded_turn.addresses
+		// при DTLS timeout (health отметит релей только с evidence).
+		p.credPool.noteRelayFailure(connIdx, credSlot, creds, turnAddr, dtlsStart, true)
 		connCancel()
 		select {
 		case turnErr := <-turnDone:
@@ -3429,6 +3433,11 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	dtlsStart := time.Now()
 	dtlsConn, err := dialDTLSWrapA(connCtx, wrapAPC, p.peer)
 	if err != nil {
+		// DTLS не поднялся: allocation прошёл, а peer не ответил. Реле
+		// не «молчит» (он ответил на Allocate), но его peer-путь мёртв —
+		// курсор слота двигается, чтобы следующая попытка брала следующий
+		// адрес из seeded_turn.addresses (ротация при DTLS timeout).
+		p.credPool.noteRelayFailure(connIdx, credSlot, creds, turnAddr, attempt, true)
 		connCancel()
 		select {
 		case turnErr := <-turnDone:

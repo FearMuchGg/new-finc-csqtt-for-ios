@@ -722,6 +722,10 @@ func NewProxy(cfg Config) *Proxy {
 		p.wrapAKey = wrapAKey
 		p.wrapAProvCh = make(chan struct{})
 	}
+	// DION-WRAP reuses the same GETCONF provisioning channel (WrapAProvision).
+	if cfg.UseDionWrap {
+		p.wrapAProvCh = make(chan struct{})
+	}
 	// If no external solver provided, use the built-in channel-based solver
 	// that waits for SolveCaptcha() to be called (e.g. from iOS UI).
 	if p.config.CaptchaSolver == nil {

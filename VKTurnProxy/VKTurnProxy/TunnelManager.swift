@@ -217,10 +217,12 @@ extension TunnelConfig {
             csqttDeviceID: s.csqttDeviceID,
             csqttBoundedWrites: s.csqttBoundedWrites,
             csqttGeneration: s.csqttGeneration,
-            // 🚨 DION-WRAP (WDTT-WRAP-v1) — UDP-протокол: у DION UDP и TCP живут
-            // на разных портах (3478/udp и 443/tcp), и фильтр эндпоинтов под
-            // useUDP=false выбрал бы TCP, где обфускация не разбирается.
-            useUDP: useDion ? true : s.useUDP,
+            // 🚨 Тумблер «Use UDP to TURN»:
+            //  • DION (DION-WRAP) — UDP принудительно (обфускация UDP-only);
+            //  • csqtt — отдельный транспорт, тумблер НЕ применяется (TCP по
+            //    умолчанию; для DION-кредов — UDP, т.к. DION требует UDP);
+            //  • остальные — как выбрано пользователем.
+            useUDP: useDion ? true : (useCsqtt ? (credsProvider == TunnelConfig.providerDION) : s.useUDP),
             forceLegacyCaptcha: d.bool(forKey: "forceLegacyCaptcha"),
             uplinkSynthMbit: d.double(forKey: "uplinkSynthMbit"),
             uplinkSynthSec: d.integer(forKey: "uplinkSynthSec"),
@@ -249,7 +251,7 @@ extension TunnelConfig {
             serverName: s.serverName,
             credsProvider: credsProvider,
             useDionCreds: useDion,
-            useDionWrap: useDion,
+            useDionWrap: useDion && (s.useWrapA || s.useWrapS || s.useWrap),
             dionLink: useDion ? TunnelConfig.dionAutoLink : ""
         )
     }

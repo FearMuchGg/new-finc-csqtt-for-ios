@@ -616,6 +616,33 @@ func NewProxy(cfg Config) *Proxy {
 			log.Printf("proxy: WRAP layer enabled (server must run with matching -wrap and -wrap-key)")
 		}
 	}
+	// DION-WRAP: same key derivation + deviceID policy as WRAP-A. Validated
+	// FIRST so the log doesn't claim WRAP-A is enabled when DION-WRAP took
+	// precedence (mutual exclusivity below).
+	var dionWrapKey []byte
+	if cfg.UseDionWrap {
+		if cfg.DionWrapPassword == "" {
+			cfg.DionWrapPassword = cfg.WrapAPassword
+		}
+		if cfg.DionWrapPassword == "" {
+			log.Printf("proxy: WARN UseDionWrap=true but DionWrapPassword is empty — disabling DION-WRAP")
+			cfg.UseDionWrap = false
+		} else if key, err := DeriveDionWrapKey(cfg.DionWrapPassword); err != nil {
+			log.Printf("proxy: WARN DION-WRAP key derivation failed: %v — disabling DION-WRAP", err)
+			cfg.UseDionWrap = false
+		} else {
+			dionWrapKey = key
+			if cfg.DeviceID == "" {
+				cfg.DeviceID = uuid.New().String()
+				log.Printf("proxy: DION-WRAP generated session deviceID %s", cfg.DeviceID)
+			}
+			log.Printf("proxy: DION-WRAP (WDTT-WRAP-v1) mode enabled — no DTLS, GETCONF auto-provisions WireGuard")
+			// Mutually exclusive with the other transports.
+			cfg.UseWrapA = false
+			cfg.UseSrtp = false
+			cfg.UseDTLS = false
+		}
+	}
 	// WRAP-A (amurcanov-compatible) transport: derive the obfuscation key
 	// from the password up front and ensure a stable deviceID. Disable the
 	// mode (rather than fail) on bad input so the operator sees a clear log
@@ -637,29 +664,8 @@ func NewProxy(cfg Config) *Proxy {
 			log.Printf("proxy: WRAP-A (amurcanov-compatible) mode enabled — server provisions WireGuard via GETCONF")
 		}
 	}
-	// DION-WRAP: same key derivation + deviceID policy as WRAP-A.
-	if cfg.UseDionWrap {
-		if cfg.DionWrapPassword == "" {
-			cfg.DionWrapPassword = cfg.WrapAPassword
-		}
-		if cfg.DionWrapPassword == "" {
-			log.Printf("proxy: WARN UseDionWrap=true but DionWrapPassword is empty — disabling DION-WRAP")
-			cfg.UseDionWrap = false
-		} else if _, err := DeriveDionWrapKey(cfg.DionWrapPassword); err != nil {
-			log.Printf("proxy: WARN DION-WRAP key derivation failed: %v — disabling DION-WRAP", err)
-			cfg.UseDionWrap = false
-		} else {
-			if cfg.DeviceID == "" {
-				cfg.DeviceID = uuid.New().String()
-				log.Printf("proxy: DION-WRAP generated session deviceID %s", cfg.DeviceID)
-			}
-			log.Printf("proxy: DION-WRAP (WDTT-WRAP-v1) mode enabled — no DTLS, GETCONF auto-provisions WireGuard")
-			// Mutually exclusive with the other transports.
-			cfg.UseWrapA = false
-			cfg.UseSrtp = false
-			cfg.UseDTLS = false
-		}
-	}
+	_ = dionWrapKey
+	_ = wrapAKey
 	// (atomic.Int64 zero values are fine for a brand-new struct, but explicit
 	//  for clarity in case Proxy is ever pooled in the future.)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2489,6 +2495,9 @@ func (p *Proxy) fetchCredsForProvider(allowCaptchaBlock bool, slot int) (string,
 // (лог устройства 2026-12-07 18:58). Пустой Transport — «оба допустимы»:
 // тогда решает профиль, как и раньше.
 func (p *Proxy) useUDPForCreds(creds *TURNCreds) bool {
+	if p.config.UseDionWrap {
+		return true
+	}
 	if creds != nil && creds.Transport != "" {
 		return creds.Transport == "udp"
 	}

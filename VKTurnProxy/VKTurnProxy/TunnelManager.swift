@@ -201,7 +201,22 @@ extension TunnelConfig {
             vkLink: (useTurnplus || useDion) ? "" : (lines.first ?? ""),
             cookieLinks: (useTurnplus || useDion) ? [] : (useOKCalls ? [] : lines),
             okLinks: [],
-            peerAddress: s.peerAddress,
+        let peerAddress = useDion
+            ? TunnelConfig.dionPeerAddress(s.peerAddress)
+            : s.peerAddress
+        return TunnelConfig(
+            privateKey: s.privateKey,
+            peerPublicKey: s.peerPublicKey,
+            presharedKey: s.presharedKey.isEmpty ? nil : s.presharedKey,
+            tunnelAddress: s.tunnelAddress,
+            dnsServers: s.dnsServers,
+            allowedIPs: "0.0.0.0/0",
+            mtu: String(TunnelMTU.resolve(storedMTU)),
+            mtuExplicit: storedMTU != TunnelMTU.automatic,
+            vkLink: (useTurnplus || useDion) ? "" : (lines.first ?? ""),
+            cookieLinks: (useTurnplus || useDion) ? [] : (useOKCalls ? [] : lines),
+            okLinks: [],
+            peerAddress: peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
             wrapKeyHex: s.wrapKeyHex,
@@ -217,7 +232,10 @@ extension TunnelConfig {
             csqttDeviceID: s.csqttDeviceID,
             csqttBoundedWrites: s.csqttBoundedWrites,
             csqttGeneration: s.csqttGeneration,
-            useUDP: s.useUDP,
+            // 🚨 DION-WRAP (WDTT-WRAP-v1) — UDP-протокол: у DION UDP и TCP живут
+            // на разных портах (3478/udp и 443/tcp), и фильтр эндпоинтов под
+            // useUDP=false выбрал бы TCP, где обфускация не разбирается.
+            useUDP: useDion ? true : s.useUDP,
             forceLegacyCaptcha: d.bool(forKey: "forceLegacyCaptcha"),
             uplinkSynthMbit: d.double(forKey: "uplinkSynthMbit"),
             uplinkSynthSec: d.integer(forKey: "uplinkSynthSec"),
@@ -3918,6 +3936,22 @@ struct TunnelConfig {
     static let providerVK = "vk"
     static let providerDION = "dion"
     static let dionAutoLink = "dion:auto"
+
+    /// DION-WRAP (WDTT-WRAP-v1) живёт на порту Direct WG — 56002. Если
+    /// пользователь указал WRAP-A-порт 56000 (или ничего не указал), подставляем
+    /// 56002 автоматически, чтобы не требовать ручной правки профиля.
+    static func dionPeerAddress(_ peer: String) -> String {
+        let trimmed = peer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "127.0.0.1:56002" }
+        if let lastColon = trimmed.lastIndex(of: ":") {
+            let port = trimmed[trimmed.index(after: lastColon)...]
+            if port == "56000" || port == "56001" {
+                return String(trimmed[..<lastColon]) + ":56002"
+            }
+            return trimmed
+        }
+        return trimmed + ":56002"
+    }
 }
 
 extension TunnelConfig {

@@ -222,7 +222,7 @@ extension TunnelConfig {
             //  • csqtt — отдельный транспорт, тумблер НЕ применяется (TCP по
             //    умолчанию; для DION-кредов — UDP, т.к. DION требует UDP);
             //  • остальные — как выбрано пользователем.
-            useUDP: useDion ? true : (useCsqtt ? (credsProvider == TunnelConfig.providerDION) : s.useUDP),
+            useUDP: useDion ? true : (s.useCsqtt ? (credsProvider == TunnelConfig.providerDION) : s.useUDP),
             forceLegacyCaptcha: d.bool(forKey: "forceLegacyCaptcha"),
             uplinkSynthMbit: d.double(forKey: "uplinkSynthMbit"),
             uplinkSynthSec: d.integer(forKey: "uplinkSynthSec"),

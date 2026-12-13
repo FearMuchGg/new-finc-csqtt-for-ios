@@ -201,22 +201,7 @@ extension TunnelConfig {
             vkLink: (useTurnplus || useDion) ? "" : (lines.first ?? ""),
             cookieLinks: (useTurnplus || useDion) ? [] : (useOKCalls ? [] : lines),
             okLinks: [],
-        let peerAddress = useDion
-            ? TunnelConfig.dionPeerAddress(s.peerAddress)
-            : s.peerAddress
-        return TunnelConfig(
-            privateKey: s.privateKey,
-            peerPublicKey: s.peerPublicKey,
-            presharedKey: s.presharedKey.isEmpty ? nil : s.presharedKey,
-            tunnelAddress: s.tunnelAddress,
-            dnsServers: s.dnsServers,
-            allowedIPs: "0.0.0.0/0",
-            mtu: String(TunnelMTU.resolve(storedMTU)),
-            mtuExplicit: storedMTU != TunnelMTU.automatic,
-            vkLink: (useTurnplus || useDion) ? "" : (lines.first ?? ""),
-            cookieLinks: (useTurnplus || useDion) ? [] : (useOKCalls ? [] : lines),
-            okLinks: [],
-            peerAddress: peerAddress,
+            peerAddress: useDion ? TunnelConfig.dionPeerAddress(s.peerAddress) : s.peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
             wrapKeyHex: s.wrapKeyHex,

@@ -320,6 +320,13 @@ type ProxyConfig struct {
 	// WrapAPassword is the shared secret: HKDF input for the obfuscation key
 	// AND GETCONF authentication. Required when use_wrap_a is true.
 	WrapAPassword string `json:"wrap_a_password,omitempty"`
+	// UseDionWrap enables DION-WRAP (WDTT-WRAP-v1 over TURN, no DTLS). Used
+	// automatically when the DION credential source is selected. The server
+	// provisions WireGuard via GETCONF on the same path as WRAP-A.
+	UseDionWrap bool `json:"use_dion_wrap,omitempty"`
+	// DionWrapPassword is the shared secret for DION-WRAP. Reuses
+	// wrap_a_password when empty.
+	DionWrapPassword string `json:"dion_wrap_password,omitempty"`
 	// DeviceID is the stable per-install identifier sent in GETCONF (the
 	// server keys the minted WG device on it). The app should persist one in
 	// the App Group; if empty, the proxy generates a per-session UUID.
@@ -462,6 +469,8 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 		UseSrtp:          pcfg.UseSrtp,
 		UseWrapA:         pcfg.UseWrapA,
 		WrapAPassword:    pcfg.WrapAPassword,
+		UseDionWrap:      pcfg.UseDionWrap,
+		DionWrapPassword: pcfg.DionWrapPassword,
 		DeviceID:         pcfg.DeviceID,
 		NumConns:         pcfg.NumConns,
 		CredPoolCooldown: time.Duration(pcfg.CredPoolCooldownSeconds) * time.Second,

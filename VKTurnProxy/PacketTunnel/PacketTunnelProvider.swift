@@ -488,6 +488,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // (wgWaitWrapAProvision) and override wg_config + address/dns/mtu — the
         // user entered none of those.
         let isWrapA = (config["use_wrap_a"] as? Bool) ?? false
+        let isDionWrap = (config["use_dion_wrap"] as? Bool) ?? false
         // csqtt (stage 5): no WireGuard at all — the server hands out the
         // tunnel IP and DNS (csqttProvision) and the bridge pumps raw IP
         // packets; wg_config is a placeholder on this path, like WRAP-A's.
@@ -680,7 +681,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             var effAddress = tunnelAddress
             var effDNS = dnsServers
             var effMTU = mtu
-            if isWrapA {
+            if isWrapA || isDionWrap {
                 self.logMsg("WRAP-A: fetching GETCONF provision...")
                 guard let provJSON = backend.waitWrapAProvision(timeoutMs: 30_000) else {
                     self.failStart(backend, at: "WRAP-A provision", line: "ERROR: wgWaitWrapAProvision returned null — aborting",

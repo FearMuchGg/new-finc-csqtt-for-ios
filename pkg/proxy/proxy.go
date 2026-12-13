@@ -148,6 +148,15 @@ type Config struct {
 	// for the obfuscation key (deriveWrapAKey) AND GETCONF authentication.
 	// One UI field. Required when UseWrapA is true.
 	WrapAPassword string
+	// UseDionWrap enables the "DION-WRAP" transport: WDTT-WRAP-v1 (RTP
+	// obfuscation, ChaCha20-Poly1305) over VK/DION TURN, then GETCONF for
+	// WireGuard auto-provisioning — no DTLS. Used automatically when the DION
+	// credential source is selected (DION cuts DTLS). Mutually exclusive with
+	// the other transports; selected first in the runConnection dispatch.
+	UseDionWrap bool
+	// DionWrapPassword is the shared secret for DION-WRAP (HKDF input + GETCONF
+	// auth). Reuses the same UI field as WrapAPassword.
+	DionWrapPassword string
 	// DeviceID is the stable per-install identifier sent in GETCONF. The
 	// server keys the minted WireGuard device on it, so it must be constant
 	// across all conns of a tunnel (and ideally across launches — the bridge
@@ -628,7 +637,29 @@ func NewProxy(cfg Config) *Proxy {
 			log.Printf("proxy: WRAP-A (amurcanov-compatible) mode enabled — server provisions WireGuard via GETCONF")
 		}
 	}
-	// Fresh global session — clear any leftover pion-degradation counters.
+	// DION-WRAP: same key derivation + deviceID policy as WRAP-A.
+	if cfg.UseDionWrap {
+		if cfg.DionWrapPassword == "" {
+			cfg.DionWrapPassword = cfg.WrapAPassword
+		}
+		if cfg.DionWrapPassword == "" {
+			log.Printf("proxy: WARN UseDionWrap=true but DionWrapPassword is empty — disabling DION-WRAP")
+			cfg.UseDionWrap = false
+		} else if _, err := DeriveDionWrapKey(cfg.DionWrapPassword); err != nil {
+			log.Printf("proxy: WARN DION-WRAP key derivation failed: %v — disabling DION-WRAP", err)
+			cfg.UseDionWrap = false
+		} else {
+			if cfg.DeviceID == "" {
+				cfg.DeviceID = uuid.New().String()
+				log.Printf("proxy: DION-WRAP generated session deviceID %s", cfg.DeviceID)
+			}
+			log.Printf("proxy: DION-WRAP (WDTT-WRAP-v1) mode enabled — no DTLS, GETCONF auto-provisions WireGuard")
+			// Mutually exclusive with the other transports.
+			cfg.UseWrapA = false
+			cfg.UseSrtp = false
+			cfg.UseDTLS = false
+		}
+	}
 	// (atomic.Int64 zero values are fine for a brand-new struct, but explicit
 	//  for clarity in case Proxy is ever pooled in the future.)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2185,8 +2216,12 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 		switch {
 		case p.sessionHook != nil: // a test seam, nil in production
 			err = p.sessionHook(connCtx, connIdx)
+		case p.config.UseDionWrap:
+			err = p.runDionWrapSession(connCtx, linkID, readyCh, &signaled, connIdx)
 		case p.config.UseWrapA:
 			err = p.runWrapASession(connCtx, linkID, readyCh, &signaled, connIdx)
+		case p.config.UseDionWrap:
+			err = p.runDionWrapSession(connCtx, linkID, readyCh, &signaled, connIdx)
 		case p.config.UseSrtp:
 			err = p.runSRTPSession(connCtx, linkID, readyCh, &signaled, connIdx)
 		case p.config.UseDTLS:

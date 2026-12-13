@@ -246,6 +246,7 @@ extension TunnelConfig {
             serverName: s.serverName,
             credsProvider: credsProvider,
             useDionCreds: useDion,
+            useDionWrap: useDion,
             dionLink: useDion ? TunnelConfig.dionAutoLink : ""
         )
     }
@@ -3293,8 +3294,17 @@ class TunnelManager: ObservableObject {
             let devID = config.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
             dict["device_id"] = devID.isEmpty ? wrapADeviceID() : devID
         }
-        // csqtt (stage 5): the extension routes this config to csqttStart
-        // instead of wgStartVKBootstrap; peer_addr is the csqtt server. The
+        // DION-WRAP (WDTT-WRAP-v1 over TURN, no DTLS): same GETCONF path as
+        // WRAP-A, but the obfuscation is applied to raw UDP packets instead of
+        // DTLS records. Used automatically when the DION credential source is
+        // selected (DION cuts DTLS). Gated so non-DION users don't get the
+        // password or a generated deviceID in their config.
+        if config.useDionWrap {
+            dict["use_dion_wrap"] = true
+            dict["dion_wrap_password"] = config.wrapAPassword
+            let devID = config.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["device_id"] = devID.isEmpty ? wrapADeviceID() : devID
+        }
         // device identity is per server (minted when the mode is chosen) and
         // must stay constant — the server binds the password to it.
         if config.useCsqtt {
@@ -3899,6 +3909,7 @@ struct TunnelConfig {
     /// true — креды берутся из комнаты DION; VK-ссылка и cookie-режим не
     /// участвуют, а подписка TURNPLUS даёт только список серверов.
     var useDionCreds: Bool = false
+    var useDionWrap: Bool = false
     /// "dion:auto" (создать комнату самому) или "dion://<room>".
     var dionLink: String = ""
 
